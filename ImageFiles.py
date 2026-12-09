@@ -2,29 +2,18 @@
 """
 ImageFiles.py : gestiona el llistat d'arxius PNG de la col·lecció.
 
-Estructura de dades: un set amb els paths relatius actuals. A cada
-reload_fs() es compara amb la lectura anterior per saber què s'ha afegit
-i què s'ha eliminat (diferència de conjunts).
+Estructura de dades: un set amb els paths dels arxius de l'última lectura.
+A cada reload_fs() es compara amb la lectura anterior per saber què s'ha
+afegit i què s'ha eliminat (diferència de conjunts).
 
-Format dels paths: nom de la carpeta de la col·lecció + path dins d'ella
-(ex.: generated_images/sub/img.png), el mateix format que fan servir les
-galeries JSON. Així el path es pot obrir directament des del directori
-de treball.
+Els paths es retornen tal com els troba os.walk() a partir del directori
+indicat (si és absolut, són absoluts). Així valen des de qualsevol directori
+de treball, i cfg.get_canonical_pathfile() els pot convertir sempre al path
+relatiu a ROOT_DIR.
 """
 
 import os
 import cfg
-
-
-def _file_key(full: str) -> str:
-    """Path relatiu amb '/' i amb el nom de la carpeta arrel al davant."""
-    root = cfg.get_root()
-    real = os.path.realpath(full)
-    rel = os.path.relpath(real, root).replace(os.sep, "/")
-    if rel == ".." or rel.startswith("../"):
-        # arxiu fora de la col·lecció: path relatiu al directori de treball
-        return os.path.relpath(real).replace(os.sep, "/")
-    return os.path.basename(root) + "/" + rel
 
 
 class ImageFiles:
@@ -43,17 +32,11 @@ class ImageFiles:
         for dirpath, _dirs, names in os.walk(path):
             for name in names:
                 if name.lower().endswith(".png"):
-                    found.add(_file_key(os.path.join(dirpath, name)))
+                    found.add(os.path.join(dirpath, name))
 
         self._added = sorted(found - self._files)
         self._removed = sorted(self._files - found)
         self._files = found
-
-        # --- DEBUG TEMPORAL: esborrar quan ho hàgim vist a Gradescope ---
-        ex = sorted(found)[:1]
-        print("DEBUG-IF path={!r} n={} exemple={} existeix_des_de_cwd={}".format(
-            path, len(found), ex, [os.path.exists(e) for e in ex]))
-        # --- fi del debug ---
 
     def files_added(self) -> list:
         """Paths afegits des de l'última crida a reload_fs()."""
