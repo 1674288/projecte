@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 RecommenderSystem.py - Sistema de recomanació d'imatges (Fases 2 i 3).
 
@@ -22,6 +21,7 @@ import json
 import math
 import random
 import time
+import uuid as uuidlib
 from datetime import datetime
 from operator import mul
 
@@ -47,6 +47,10 @@ EDGE_POWER = 1.0             # cost d'una aresta = (1 - similitud) ** EDGE_POWER
 H_WEIGHT = 1.0               # pes de l'heurística de l'A*
 MAX_PATH = 12                # màxim de prompts a la resposta de la Fase 3
 SEED = 2026
+DIAG_LIMIT = 5               # consultes no resoltes que mostren un diagnòstic
+# Formes en què es pot identificar una imatge: UUID d'ImageData, clau del JSON,
+# nom d'arxiu, nom sense extensió i UUID5 d'aquests noms.
+SPACES = ("internal", "key", "base", "stem", "u5key", "u5base", "u5stem", "u5png")
 
 
 class Gallery:
@@ -79,6 +83,7 @@ class RecommenderSystem:
         self.image_id = image_id
 
         self.uuids = []        # UUID de cada imatge (posició = índex intern)
+        self.keys = []         # clau original del JSON de cada imatge
         self.pos = {}          # UUID -> índex intern
         self.vecs = []         # vectors CLIP normalitzats (llistes de floats)
         self.red = []          # vectors reduïts i normalitzats
@@ -86,6 +91,9 @@ class RecommenderSystem:
         self._members = []     # índexs de les imatges de cada clúster
         self._cache = {}       # índex -> [(similitud, índex veí), ...] ordenat
         self._ready = False
+        self._spaces = {}      # forma d'identificar -> llista d'ids (un per imatge)
+        self._alias = {}       # id (de qualsevol forma) -> (forma, índex)
+        self._diag_left = DIAG_LIMIT
 
         self._load_vectors()
 
@@ -146,7 +154,63 @@ class RecommenderSystem:
             inv = 1.0 / norm
             self.pos[uuid] = len(self.uuids)
             self.uuids.append(uuid)
+            self.keys.append(str(key))
             self.vecs.append([x * inv for x in emb])
+        self._build_aliases()
+        print("[RecommenderSystem] vectors: {} | exemple clau: {!r} | exemple UUID: {!r}".format(
+            len(self.uuids), self.keys[:1], self.uuids[:1]))
+
+    # ------------------------------------------------------------ identificadors
+    def _make_id(self, space, i):
+        if space == "internal":
+            return self.uuids[i]
+        key = self.keys[i]
+        k = key.replace("\\", "/")
+        base = k.rsplit("/", 1)[-1]
+        stem = base.rsplit(".", 1)[0]
+        if space == "key":
+            return key
+        if space == "base":
+            return base
+        if space == "stem":
+            return stem
+        ns = uuidlib.NAMESPACE_URL
+        if space == "u5key":
+            return str(uuidlib.uuid5(ns, key))
+        if space == "u5base":
+            return str(uuidlib.uuid5(ns, base))
+        if space == "u5stem":
+            return str(uuidlib.uuid5(ns, stem))
+        return str(uuidlib.uuid5(ns, stem + ".png"))          # u5png
+
+    def _space_ids(self, space):
+        ids = self._spaces.get(space)
+        if ids is None:
+            ids = [self._make_id(space, i) for i in range(len(self.uuids))]
+            self._spaces[space] = ids
+        return ids
+
+    def _build_aliases(self):
+        """Permet identificar cada imatge amb qualsevol de les formes de SPACES."""
+        self._alias = {}
+        for space in SPACES:
+            for i, ident in enumerate(self._space_ids(space)):
+                self._alias.setdefault(ident, (space, i))
+
+    def _resolve_id(self, ident):
+        """(forma, índex intern) d'un identificador, o None si no el coneixem."""
+        try:
+            return self._alias.get(ident)
+        except TypeError:
+            return None
+
+    def _unresolved(self, ident):
+        """Les primeres vegades, fa visible el problema amb un error informatiu."""
+        if self._diag_left > 0:
+            self._diag_left -= 1
+            raise LookupError(
+                "Identificador no trobat: {!r} | imatges: {} | exemples: UUID={!r} clau={!r}".format(
+                    ident, len(self.uuids), self.uuids[:2], self.keys[:2]))
 
     # ------------------------------------------------------------ índex
     def preprocess(self):
@@ -262,8 +326,12 @@ class RecommenderSystem:
             ordered from most to least similar
         """
         gallery = Gallery()
-        i = self.pos.get(query_uuid)
-        if i is None or k <= 0:
+        hit = self._resolve_id(query_uuid)
+        if hit is None:
+            self._unresolved(query_uuid)
+            return gallery
+        space, i = hit
+        if k <= 0:
             return gallery
         if not self._ready:
             self.preprocess()
@@ -271,7 +339,8 @@ class RecommenderSystem:
         if res is None or len(res) < k:
             res = self._top(i, max(k, KNN))
             self._cache[i] = res
-        gallery.images = [self.uuids[j] for _, j in res[:k]]
+        ids = self._space_ids(space)           # mateixa forma d'identificar que la consulta
+        gallery.images = [ids[j] for _, j in res[:k]]
         return gallery
 
     # ------------------------------------------------------------ Fase 3
@@ -341,9 +410,11 @@ class RecommenderSystem:
         Find a transition path of prompts connecting two images.
         First element is the prompt of uuid_1, last is the prompt of uuid_2.
         """
-        a, b = self.pos.get(uuid_1), self.pos.get(uuid_2)
-        if a is None or b is None:
+        h1, h2 = self._resolve_id(uuid_1), self._resolve_id(uuid_2)
+        if h1 is None or h2 is None:
+            self._unresolved(uuid_1 if h1 is None else uuid_2)
             return []
+        a, b = h1[1], h2[1]
         if not self._ready:
             self.preprocess()
         path = [a] if a == b else self._limit_path(self._shortest_path(a, b))
