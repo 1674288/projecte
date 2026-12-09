@@ -6,6 +6,9 @@ Estructura de dades: un diccionari uuid -> entrada, on cada entrada és un
 diccionari amb el path, les metadades (strings) i les dimensions.
 Si un camp de metadades no existeix, es retorna el string "None".
 Si el UUID no existeix, els getters retornen None.
+
+Un comptador de versió (get_version) puja a cada canvi de dades; així
+SearchMetadata sap quan ha de refer les seves llistes de textos.
 """
 
 import os
@@ -16,21 +19,21 @@ from PIL import Image
 class ImageData:
 
     def __init__(self):
-        self._images = {}   # uuid -> {"file", "metadata", "dimensions"}
+        self._images = {}   # uuid -> {"file", "metadata", "dimensions", "loaded"}
+        self._version = 0
 
     def _resolve(self, file) -> str:
-        """Path real de l'arxiu al disc. El path guardat pot ser absolut,
-        relatiu al directori de treball (generated_images/x.png) o relatiu
-        a ROOT_DIR (x.png)."""
+        """Path real de l'arxiu al disc. El path guardat pot ser relatiu a
+        ROOT_DIR (x.png), absolut o relatiu al directori de treball."""
         file = str(file)
         root = cfg.get_root()
-        candidates = [file,
-                      os.path.join(root, file),
+        candidates = [os.path.join(root, file),
+                      file,
                       os.path.join(os.path.dirname(root), file)]
         for candidate in candidates:
             if os.path.isfile(candidate):
                 return candidate
-        return candidates[1]
+        return candidates[0]
 
     def _read_dimensions(self, file) -> tuple:
         """(width, height) de la imatge, o (-1, -1) si no es pot llegir."""
@@ -39,6 +42,10 @@ class ImageData:
                 return (img.width, img.height)
         except Exception:
             return (-1, -1)
+
+    def get_version(self) -> int:
+        """Número que canvia cada vegada que canvien les dades."""
+        return self._version
 
     def add_image(self, uuid: str, file: str) -> None:
         """Crea l'entrada amb metadades buides (encara no llegides).
@@ -51,12 +58,15 @@ class ImageData:
         self._images[uuid] = {
             "file": file,
             "metadata": {},
-            "dimensions": None,      # es llegeixen quan es demanen
+            "dimensions": None,
+            "loaded": False,
         }
+        self._version += 1
 
     def remove_image(self, uuid: str) -> None:
         """Elimina la imatge i totes les seves metadades."""
-        self._images.pop(uuid, None)
+        if self._images.pop(uuid, None) is not None:
+            self._version += 1
 
     def load_metadata(self, uuid: str) -> None:
         """Llegeix les metadades embegudes al PNG (es pot cridar vàries vegades)."""
@@ -77,8 +87,9 @@ class ImageData:
             except Exception:
                 metadata = None
         entry["metadata"] = metadata if metadata else {}
-
-        entry["dimensions"] = self._read_dimensions(entry["file"])
+        entry["dimensions"] = None      # es llegeixen quan es demanen
+        entry["loaded"] = True
+        self._version += 1
 
     # ---- accés als camps ------------------------------------------------
 
@@ -113,9 +124,9 @@ class ImageData:
         return self._field(uuid, "Created_Date")
 
     def get_dimensions(self, uuid: str) -> tuple:
-        """(width, height) de la imatge; None si el UUID no existeix."""
+        """(width, height) un cop carregades les metadades; None abans o si el UUID no existeix."""
         entry = self._images.get(uuid)
-        if entry is None:
+        if entry is None or not entry["loaded"]:
             return None
         if entry["dimensions"] is None:
             entry["dimensions"] = self._read_dimensions(entry["file"])
