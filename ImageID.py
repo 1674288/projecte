@@ -3,8 +3,8 @@
 ImageID.py : genera i gestiona els identificadors únics (UUID) de les imatges.
 
 Estructura de dades: dos diccionaris, un per fitxer -> uuid i un altre per
-uuid -> fitxer. Així consultar per fitxer (get_uuid) i eliminar per uuid
-(remove_uuid) són operacions directes, sense recórrer res.
+uuid -> fitxer. Així consultar per fitxer (get_uuid), consultar per UUID
+(get_file) i eliminar per UUID (remove_uuid) són operacions directes.
 """
 
 import cfg
@@ -32,6 +32,10 @@ class ImageID:
     def get_uuid(self, file: str) -> str:
         """UUID associat a 'file', o None si no s'ha generat."""
         return self._by_file.get(file)
+
+    def get_file(self, uuid: str) -> str:
+        """Path associat a 'uuid', o None si no existeix."""
+        return self._by_uuid.get(uuid)
 
     def remove_uuid(self, uuid: str) -> None:
         """Elimina el UUID del registre; després es podrà tornar a generar."""
