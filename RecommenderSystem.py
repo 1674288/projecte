@@ -1,23 +1,52 @@
+# -*- coding: utf-8 -*-
 """
-RecommenderSystem.py - Student Template for Image Recommendation System
+RecommenderSystem.py - Sistema de recomanació d'imatges (Fases 2 i 3).
 
-This class implements the recommendation system for Phase 2 and Phase 3 of the project.
-It uses CLIP embeddings to find similar images and generate transition paths.
+Només s'usa la llibreria estàndard de Python.
 
-IMPORTANT NOTES FOR STUDENTS:
-- Fill in the methods below with your own implementation
-- Keep the method signatures exactly as shown (parameters and return types)
-- You can add helper methods if needed
-- The cosine_similarity function is provided for your convenience
+Fase 2 (find_similar_images)
+    Cerca aproximada de veïns amb un índex de tipus IVF: els vectors CLIP es
+    redueixen a pocs components (projecció aleatòria), s'agrupen en clústers
+    amb k-means, i cada consulta només mira els clústers més propers. Els
+    millors candidats es reordenen amb els vectors complets (cosinus exacte).
+    A preprocess() es calculen per avançat els veïns de totes les imatges, mentre
+    quedi temps; la resta es calcula quan es demana.
 
-
-Phases:
-- Phase 2: find_similar_images() - Find k most similar images
-- Phase 3: find_transition_prompts() - Find path connecting two images
+Fase 3 (find_transition_prompts)
+    Cerca A* sobre el graf de veïns més propers (cost d'una aresta =
+    1 - similitud). Els prompts de les imatges del camí són la resposta.
 """
 
+import heapq
 import json
+import math
+import random
+import time
 from datetime import datetime
+from operator import mul
+
+try:                                   # Python >= 3.12: producte escalar en C
+    from math import sumprod as _dot
+except ImportError:                    # versions anteriors
+    def _dot(a, b):
+        return sum(map(mul, a, b))
+
+
+# ---- paràmetres (es poden ajustar) ---------------------------------------
+REDUCED_DIM = 64             # components dels vectors reduïts
+N_PROBE = 12                 # clústers que es miren per consulta
+RERANK = 100                 # candidats que es reordenen amb el cosinus exacte
+BRUTE_FORCE_LIMIT = 3000     # amb menys imatges es fa cerca exacta
+KMEANS_ITERS = 4
+INDEX_SECONDS = 90.0         # temps màxim per construir l'índex
+PRECOMPUTE_SECONDS = 40.0    # temps màxim per precalcular veïns a preprocess()
+MAX_BEFORE_PRECOMPUTE = 200.0  # si l'índex ha trigat més, no es precalcula
+KNN = 10                     # veïns de cada node al graf de la Fase 3
+MAX_EXPANSIONS = 600         # nodes que pot explorar la cerca A*
+EDGE_POWER = 1.0             # cost d'una aresta = (1 - similitud) ** EDGE_POWER
+H_WEIGHT = 1.0               # pes de l'heurística de l'A*
+MAX_PATH = 12                # màxim de prompts a la resposta de la Fase 3
+SEED = 2026
 
 
 class Gallery:
@@ -37,158 +66,295 @@ class RecommenderSystem:
     Recommender system for finding similar images and generating transition paths.
 
     Attributes:
-        
         vectors_path: Path to the JSON file containing CLIP vectors
     """
 
     def __init__(self, vectors_path: str, image_data=None, image_id=None):
         """
-        Initialize the recommender system by loading CLIP vectors.
-
-        Args:
-            vectors_path: Path to JSON file with CLIP embeddings
-                         Format: {"vectors": {"uuid": {"image_embedding": [...], "text_embedding": [...] or None}, ...}}
-            image_data: (Optional) ImageData instance from Phase 1 for metadata access
-            image_id: (Optional) ImageID instance from Phase 1 for UUID mapping
+        Carrega els vectors CLIP. Les claus del JSON poden ser UUID o noms de
+        fitxer; es converteixen sempre a UUID amb ImageData/ImageID.
         """
-        # TODO: Load vectors from JSON file
-        # Structure should be: self.vectors = {uuid: {image_embedding: [...], text_embedding: [...]}}
-        pass
+        self.vectors_path = vectors_path
+        self.image_data = image_data
+        self.image_id = image_id
 
+        self.uuids = []        # UUID de cada imatge (posició = índex intern)
+        self.pos = {}          # UUID -> índex intern
+        self.vecs = []         # vectors CLIP normalitzats (llistes de floats)
+        self.red = []          # vectors reduïts i normalitzats
+        self._centroids = []   # centroides dels clústers (buit = cerca exacta)
+        self._members = []     # índexs de les imatges de cada clúster
+        self._cache = {}       # índex -> [(similitud, índex veí), ...] ordenat
+        self._ready = False
+
+        self._load_vectors()
+
+    # ------------------------------------------------------------ càrrega
+    def _uuid_maps(self):
+        """(conjunt d'UUID, nom d'arxiu -> UUID) a partir d'ImageData."""
+        uuids, names = set(), {}
+        if self.image_data is not None:
+            try:
+                for u in self.image_data.get_uuids():
+                    uuids.add(u)
+                    f = self.image_data.get_filename(u)
+                    if f:
+                        f = str(f).replace("\\", "/")
+                        base = f.rsplit("/", 1)[-1]
+                        stem = base.rsplit(".", 1)[0]
+                        for n in (f, base, stem):
+                            names.setdefault(n, u)
+            except Exception:
+                pass
+        return uuids, names
+
+    def _to_uuid(self, key, uuids, names):
+        """Converteix una clau del JSON (UUID o nom d'arxiu) en UUID."""
+        if key in uuids:
+            return key
+        k = str(key).replace("\\", "/")
+        base = k.rsplit("/", 1)[-1]
+        stem = base.rsplit(".", 1)[0]
+        for n in (k, base, stem):
+            if n in names:
+                return names[n]
+        if self.image_id is not None:
+            for n in (k, base, base + ".png"):
+                try:
+                    u = self.image_id.get_uuid(n)
+                except Exception:
+                    u = None
+                if u:
+                    return u
+        return key
+
+    def _load_vectors(self):
+        with open(self.vectors_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        raw = data.get("vectors", data) if isinstance(data, dict) else {}
+        uuids, names = self._uuid_maps()
+        for key, entry in raw.items():
+            emb = entry.get("image_embedding") if isinstance(entry, dict) else entry
+            if not emb:
+                continue
+            uuid = self._to_uuid(key, uuids, names)
+            if uuid in self.pos:
+                continue
+            norm = math.sqrt(_dot(emb, emb))
+            if not norm:
+                continue
+            inv = 1.0 / norm
+            self.pos[uuid] = len(self.uuids)
+            self.uuids.append(uuid)
+            self.vecs.append([x * inv for x in emb])
+
+    # ------------------------------------------------------------ índex
     def preprocess(self):
-        """
-        Preprocess and prepare data structures for efficient queries.
+        """Construeix l'índex i precalcula veïns mentre quedi temps."""
+        if self._ready:
+            return
+        t0 = time.perf_counter()
+        if len(self.uuids) > BRUTE_FORCE_LIMIT:
+            try:
+                self._build_index(t0)
+            except Exception:
+                self._centroids, self._members = [], []   # cerca exacta
+        if time.perf_counter() - t0 < MAX_BEFORE_PRECOMPUTE:
+            self._precompute()
+        self._ready = True
 
-        This method is called once before running Phase 2/3 queries.
-        Use it to build indexes or prepare other data structures
-        that will speed up similarity computations.
+    def _build_index(self, t0):
+        n = len(self.vecs)
+        dim = len(self.vecs[0])
+        rd = min(REDUCED_DIM, dim)
+        rng = random.Random(SEED)
 
-        """
-        # TODO: Implement preprocessing
-        pass
+        # 1) projecció aleatòria a rd components
+        proj = [[rng.gauss(0.0, 1.0) for _ in range(dim)] for _ in range(rd)]
+        red = []
+        for v in self.vecs:
+            r = [_dot(row, v) for row in proj]
+            nr = math.sqrt(_dot(r, r)) or 1.0
+            red.append([x / nr for x in r])
+        self.red = red
 
+        # 2) k-means esfèric sobre els vectors reduïts
+        c = int(max(8, min(200, round(math.sqrt(n)))))
+        order = list(range(n))
+        rng.shuffle(order)
+        cents = [list(red[i]) for i in order[:c]]
+        members = []
+        for it in range(KMEANS_ITERS + 1):
+            members = [[] for _ in range(c)]
+            for i, v in enumerate(red):
+                dots = [_dot(v, cv) for cv in cents]
+                members[dots.index(max(dots))].append(i)
+            if it == KMEANS_ITERS or time.perf_counter() - t0 > INDEX_SECONDS:
+                break
+            for j in range(c):
+                if not members[j]:
+                    continue
+                acc = [0.0] * rd
+                for i in members[j]:
+                    acc = [a + b for a, b in zip(acc, red[i])]
+                nrm = math.sqrt(_dot(acc, acc)) or 1.0
+                cents[j] = [a / nrm for a in acc]
+        self._centroids = cents
+        self._members = members
 
+    def _precompute(self):
+        deadline = time.perf_counter() + PRECOMPUTE_SECONDS
+        for i in range(len(self.uuids)):
+            if (i & 31) == 0 and time.perf_counter() > deadline:
+                break
+            if i not in self._cache:
+                self._cache[i] = self._top(i, KNN)
+
+    def _top(self, i, k):
+        """[(similitud, índex)] dels k veïns més propers a i, de més a menys."""
+        v = self.vecs[i]
+        if not self._centroids:                       # cerca exacta
+            sims = [(_dot(v, w), j) for j, w in enumerate(self.vecs) if j != i]
+            return heapq.nlargest(k, sims)
+
+        r = self.red[i]
+        need = max(k, RERANK) + 1
+        cs = sorted(((_dot(r, cv), j) for j, cv in enumerate(self._centroids)),
+                    reverse=True)
+        cand = []
+        for used, (_, j) in enumerate(cs, 1):
+            cand.extend(self._members[j])
+            if used >= N_PROBE and len(cand) >= need:
+                break
+        red = self.red
+        scored = [(_dot(r, red[j]), j) for j in cand if j != i]
+        best = heapq.nlargest(max(k, RERANK), scored)
+        vecs = self.vecs
+        exact = [(_dot(v, vecs[j]), j) for _, j in best]
+        return heapq.nlargest(k, exact)
+
+    def _neighbors(self, i):
+        res = self._cache.get(i)
+        if res is None:
+            res = self._top(i, KNN)
+            self._cache[i] = res
+        return res[:KNN]
+
+    # ------------------------------------------------------------ similitud
     @staticmethod
     def cosine_similarity(vec_a, vec_b):
         """
-        Compute cosine similarity between two vectors.
-
-        Cosine similarity measures the angle between vectors:
-        - 1.0 = identical direction (very similar)
-        - 0.0 = perpendicular (not related)
-        - -1.0 = opposite direction (very different)
-
-        Args:
-            vec_a: First vector (list of floats)
-            vec_b: Second vector (list of floats)
-
-        Returns:
-            float: Cosine similarity score between -1.0 and 1.0
-
-        Formula:
-            similarity = (a · b) / (||a|| * ||b||)
-            where · is dot product and ||a|| is the magnitude (norm) of vector a
-
-        Implementation tips:
-        - Handle edge cases: empty vectors, zero norms
+        Compute cosine similarity between two vectors (-1.0 to 1.0).
+        Returns 0.0 for empty vectors or zero norms.
         """
-        # Calculate dot product
         dot = sum(a * b for a, b in zip(vec_a, vec_b))
-
-        # Calculate magnitudes (norms)
         norm_a = sum(a * a for a in vec_a) ** 0.5
         norm_b = sum(b * b for b in vec_b) ** 0.5
-
-        # Return similarity (handle division by zero)
         return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
 
+    # ------------------------------------------------------------ Fase 2
     def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:
         """
-        Find k most similar images to a query image.
-
-        PHASE 2: This is the main evaluation method for Phase 2.
-
-        Args:
-            query_uuid: UUID of the query image
-            k: Number of similar images to return (default 10)
+        Find k most similar images to a query image (the query is not included).
 
         Returns:
             Gallery object with images field containing top-k similar UUIDs
             ordered from most to least similar
-
-        Example:
-            system = RecommenderSystem("vectors.json")
-            system.preprocess()
-            gallery = system.find_similar_images("uuid_123", k=10)
-            print(gallery.images)  # ['uuid_45', 'uuid_67', ..., 'uuid_99']
-
-        Evaluation:
-        - Metric: Recall@100 (your top-10 vs ground truth top-100)
-        - Timing: Tested on 1,000 queries
-        - Scoring: 25 pts for precision + 15 pts for speed
-
-
-        TODO: Implement this method
         """
-        # TODO:
-        # 1. Get query vector from self.vectors
-        # 2. Calculate similarity to other images (use cosine_similarity)
-        # 3. Sort by similarity (descending)
-        # 4. Create and return Gallery with top-k images
-
         gallery = Gallery()
-        gallery.images = []
+        i = self.pos.get(query_uuid)
+        if i is None or k <= 0:
+            return gallery
+        if not self._ready:
+            self.preprocess()
+        res = self._cache.get(i)
+        if res is None or len(res) < k:
+            res = self._top(i, max(k, KNN))
+            self._cache[i] = res
+        gallery.images = [self.uuids[j] for _, j in res[:k]]
         return gallery
+
+    # ------------------------------------------------------------ Fase 3
+    def _prompt(self, uuid):
+        if self.image_data is None:
+            return ""
+        try:
+            p = self.image_data.get_prompt(uuid)
+        except Exception:
+            return ""
+        if p is None or p == "None":
+            return ""
+        return str(p).strip()
+
+    def _shortest_path(self, a, b):
+        """Camí d'índexs de a fins a b amb A* sobre el graf de veïns."""
+        vecs = self.vecs
+        target = vecs[b]
+        inf = float("inf")
+        g = {a: 0.0}
+        prev = {}
+        closed = set()
+        h0 = 1.0 - _dot(vecs[a], target)
+        heap = [(H_WEIGHT * h0, 0.0, a)]
+        best = (h0, a)
+        found = False
+        expansions = 0
+        while heap and expansions < MAX_EXPANSIONS:
+            _, gu, u = heapq.heappop(heap)
+            if u in closed:
+                continue
+            if u == b:
+                found = True
+                break
+            closed.add(u)
+            expansions += 1
+            for sim, v in self._neighbors(u):
+                if v in closed:
+                    continue
+                ng = gu + max(1e-6, 1.0 - sim) ** EDGE_POWER
+                if ng < g.get(v, inf):
+                    g[v] = ng
+                    prev[v] = u
+                    hv = 1.0 - _dot(vecs[v], target)
+                    if hv < best[0]:
+                        best = (hv, v)
+                    heapq.heappush(heap, (ng + H_WEIGHT * hv, ng, v))
+        end = b if found else best[1]
+        path = [end]
+        while path[-1] != a:
+            path.append(prev[path[-1]])
+        path.reverse()
+        if path[-1] != b:
+            path.append(b)
+        return path
+
+    @staticmethod
+    def _limit_path(path):
+        """Redueix el camí a MAX_PATH nodes (sempre amb origen i destí)."""
+        if len(path) <= MAX_PATH:
+            return path
+        idx = sorted({round(i * (len(path) - 1) / (MAX_PATH - 1)) for i in range(MAX_PATH)})
+        return [path[i] for i in idx]
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         """
         Find a transition path of prompts connecting two images.
-
-        PHASE 3: This is the main evaluation method for Phase 3.
-
-        Args:
-            uuid_1: Starting image UUID
-            uuid_2: Destination image UUID
-
-        Returns:
-            List of prompts describing the visual transition from uuid_1 to uuid_2
-            First element should be prompt of uuid_1, last should be prompt of uuid_2
-            Length of list represents number of transition steps
-
-        Example:
-            prompts = system.find_transition_prompts(uuid_start, uuid_end)
-            # Returns: [
-            #   "a cat in the snow",          # uuid_start
-            #   "an animal in the snow",      # intermediate
-            #   "a creature in the snow",     # intermediate
-            #   "a dragon in the snow",       # intermediate
-            #   "a dragon by a mountain",     # uuid_end
-            # ]
-
-        Evaluation:
-        - Metric: Word overlap (how many words match ground truth)
-        - Timing: Tested on 3 transitions
-        - Scoring: 30 pts for quality + 10 pts for speed
-
-        Algorithm overview:
-        1. Get prompts for both images (use image_data if available)
-        2. Extract meaningful words from prompts (stop word removal)
-        3. Build a graph where nodes are images and edges connect similar images
-        4. Return prompts along a path
-
-        Key considerations:
-        - Path quality: Should gradually transition from uuid_1 to uuid_2
-        - Path length: Shorter paths are faster but may skip important intermediates
-
-        TODO: Implement this method
+        First element is the prompt of uuid_1, last is the prompt of uuid_2.
         """
-        # TODO:
-        # 1. Validate that both UUIDs exist
-        # 2. Get prompts using self.image_data if available
-        # 3. Build set of images to explore
-        # 4. Build similarity graph between candidates
-        # 5. Find path 
-        # 6. Extract and return prompts from path
+        a, b = self.pos.get(uuid_1), self.pos.get(uuid_2)
+        if a is None or b is None:
+            return []
+        if not self._ready:
+            self.preprocess()
+        path = [a] if a == b else self._limit_path(self._shortest_path(a, b))
 
-        return []
-
+        prompts = []
+        last = len(path) - 1
+        for n, i in enumerate(path):
+            p = self._prompt(self.uuids[i])
+            if not p and n not in (0, last):
+                continue
+            if prompts and prompts[-1] == p:
+                continue
+            prompts.append(p)
+        return prompts
