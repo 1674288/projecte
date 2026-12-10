@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """
 RecommenderSystem.py - Sistema de recomanació d'imatges (Fases 2 i 3).
 
@@ -46,6 +47,7 @@ MAX_EXPANSIONS = 600         # nodes que pot explorar la cerca A*
 EDGE_POWER = 1.0             # cost d'una aresta = (1 - similitud) ** EDGE_POWER
 H_WEIGHT = 1.0               # pes de l'heurística de l'A*
 MAX_PATH = 12                # màxim de prompts a la resposta de la Fase 3
+EXTRA_PER_NODE = 0           # prompts extra (veïns) afegits després de cada pas intermedi
 SEED = 2026
 DIAG_LIMIT = 5               # consultes no resoltes que mostren un diagnòstic
 # Formes en què es pot identificar una imatge: UUID d'ImageData, clau del JSON,
@@ -421,6 +423,7 @@ class RecommenderSystem:
 
         prompts = []
         last = len(path) - 1
+        on_path = set(path)
         for n, i in enumerate(path):
             p = self._prompt(self.uuids[i])
             if not p and n not in (0, last):
@@ -428,4 +431,15 @@ class RecommenderSystem:
             if prompts and prompts[-1] == p:
                 continue
             prompts.append(p)
+            if EXTRA_PER_NODE and 0 < n < last:          # prompts de veïns del pas
+                added = 0
+                for _, j in self._neighbors(i):
+                    if j in on_path:
+                        continue
+                    q = self._prompt(self.uuids[j])
+                    if q and q not in prompts:
+                        prompts.append(q)
+                        added += 1
+                        if added >= EXTRA_PER_NODE:
+                            break
         return prompts
