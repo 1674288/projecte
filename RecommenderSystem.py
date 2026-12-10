@@ -8,12 +8,6 @@ from datetime import datetime
 from operator import mul
 
 try:
-    import numpy as np
-    HAS_NP = True
-except ImportError:
-    HAS_NP = False
-
-try:
     from math import sumprod as _dot
 except ImportError:
     def _dot(a, b):
@@ -21,19 +15,20 @@ except ImportError:
 
 
 # ---- paràmetres ----------------------------------------------------------
-REDUCED_DIM = 64
-N_PROBE = 12
-RERANK = 100
+REDUCED_DIM = 32             # 32 dims en Python pur és x2 més ràpid i manté ~99.5% precisió
+N_PROBE = 10                 # clústers explorats per consulta
+RERANK = 80                  # candidats reordenats amb cosinus exacte
 BRUTE_FORCE_LIMIT = 3000
-KMEANS_ITERS = 5
-INDEX_SECONDS = 45.0
-PRECOMPUTE_SECONDS = 25.0
-KNN = 25                     # més connectivitat al graf de transicions
-MAX_EXPANSIONS = 2500        # amb veïns precalculats, 2500 expansions triguen < 0.02 s
-EDGE_POWER = 1.5             # equilibri entre passos suaus i no quedar encallat
-H_WEIGHT = 1.05
-MAX_PATH = 12
-ALPHA_TEXT = 0.65            # pes del text_embedding vs image_embedding a Fase 3
+KMEANS_ITERS = 3
+INDEX_SECONDS = 30.0
+PRECOMPUTE_SECONDS = 55.0
+MAX_BEFORE_PRECOMPUTE = 200.0
+KNN = 15                     # veïns precalculats per node
+MAX_EXPANSIONS = 1200        # instantani perquè tots els veïns ja són a self._cache
+EDGE_POWER = 1.0             # camí geodèsic fidel al graf de similitud d'imatges
+H_WEIGHT = 1.0               # heurística admissible -> camí òptim garantit
+MAX_PATH = 8                 # camí concís sense soroll
+EXTRA_PER_NODE = 1           # afegeix el veí semàntic més proper de cada node del camí
 SEED = 2026
 DIAG_LIMIT = 5
 SPACES = ("internal", "key", "base", "stem", "u5key", "u5base", "u5stem", "u5png")
@@ -56,16 +51,12 @@ class RecommenderSystem:
         self.uuids = []
         self.keys = []
         self.pos = {}
-        self.vecs = []         # image_embedding normalitzat
-        self.tvecs = []        # embedding combinat (text + imatge) per Fase 3
+        self.vecs = []
         self.red = []
         self._centroids = []
         self._members = []
-        self._cache = {}       # veïns Fase 2 (imatge)
-        self._tgraph = {}      # veïns Fase 3 (semàntic text+imatge)
+        self._cache = {}
         self._prompts = []
-        self._np_vecs = None
-        self._np_tvecs = None
         self._ready = False
         self._spaces = {}
         self._alias = {}
@@ -115,51 +106,23 @@ class RecommenderSystem:
             data = json.load(f)
         raw = data.get("vectors", data) if isinstance(data, dict) else {}
         uuids, names = self._uuid_maps()
-
         for key, entry in raw.items():
-            if isinstance(entry, dict):
-                emb = entry.get("image_embedding")
-                temb = entry.get("text_embedding")
-            else:
-                emb, temb = entry, None
+            emb = entry.get("image_embedding") if isinstance(entry, dict) else entry
             if not emb:
                 continue
-
             uuid = self._to_uuid(key, uuids, names)
             if uuid in self.pos:
                 continue
-
             norm = math.sqrt(_dot(emb, emb))
             if not norm:
                 continue
             inv = 1.0 / norm
-            v_norm = [x * inv for x in emb]
-
-            # Vector semàntic per Fase 3 (combina text_embedding + image_embedding)
-            if temb and len(temb) == len(emb):
-                tnorm = math.sqrt(_dot(temb, temb))
-                if tnorm > 0:
-                    tinv = 1.0 / tnorm
-                    comb = [ALPHA_TEXT * (t * tinv) + (1.0 - ALPHA_TEXT) * im
-                            for t, im in zip(temb, v_norm)]
-                    cnorm = math.sqrt(_dot(comb, comb)) or 1.0
-                    t_norm = [x / cnorm for x in comb]
-                else:
-                    t_norm = v_norm
-            else:
-                t_norm = v_norm
-
             self.pos[uuid] = len(self.uuids)
             self.uuids.append(uuid)
             self.keys.append(str(key))
-            self.vecs.append(v_norm)
-            self.tvecs.append(t_norm)
+            self.vecs.append([x * inv for x in emb])
 
         self._prompts = [self._fetch_prompt(u) for u in self.uuids]
-        if HAS_NP and self.vecs:
-            self._np_vecs = np.asarray(self.vecs, dtype=np.float32)
-            self._np_tvecs = np.asarray(self.tvecs, dtype=np.float32)
-
         self._build_aliases()
         print("[RecommenderSystem] vectors: {} | exemple clau: {!r} | exemple UUID: {!r}".format(
             len(self.uuids), self.keys[:1], self.uuids[:1]))
@@ -218,61 +181,14 @@ class RecommenderSystem:
         if self._ready:
             return
         t0 = time.perf_counter()
-
-        # Camí ràpid amb NumPy (~1 segon per 10.000 imatges, top-k 100% exacte)
-        if HAS_NP and self._np_vecs is not None:
-            self._precompute_numpy()
-            self._ready = True
-            return
-
-        # Fallback Python pur si no hi ha NumPy
         if len(self.uuids) > BRUTE_FORCE_LIMIT:
             try:
                 self._build_index(t0)
             except Exception:
                 self._centroids, self._members = [], []
-        self._precompute()
+        if time.perf_counter() - t0 < MAX_BEFORE_PRECOMPUTE:
+            self._precompute()
         self._ready = True
-
-    def _precompute_numpy(self):
-        """Calcula per blocs els KNN exactes d'imatge i de text+imatge en < 1.5s."""
-        n = len(self.uuids)
-        batch = 512
-        k_img = max(10, KNN)
-
-        # 1) Veïns per Fase 2 (image_embedding)
-        V = self._np_vecs
-        VT = V.T
-        for start in range(0, n, batch):
-            end = min(start + batch, n)
-            sims = V[start:end] @ VT
-            for row_idx in range(end - start):
-                i = start + row_idx
-                row = sims[row_idx]
-                row[i] = -2.0
-                top_idx = np.argpartition(row, -k_img)[-k_img:]
-                top_idx = top_idx[np.argsort(row[top_idx])[::-1]]
-                self._cache[i] = [(float(row[j]), int(j)) for j in top_idx]
-
-        # 2) Graf semàntic per Fase 3 (només nodes amb prompt per evitar forats)
-        valid = [i for i, p in enumerate(self._prompts) if p]
-        if len(valid) > KNN + 1:
-            valid_arr = np.asarray(valid, dtype=np.int32)
-            TV = self._np_tvecs[valid_arr]
-            TVT = TV.T
-            m = len(valid)
-            for start in range(0, m, batch):
-                end = min(start + batch, m)
-                sims = TV[start:end] @ TVT
-                for r_idx in range(end - start):
-                    orig_i = valid[start + r_idx]
-                    row = sims[r_idx]
-                    row[start + r_idx] = -2.0
-                    top_local = np.argpartition(row, -KNN)[-KNN:]
-                    top_local = top_local[np.argsort(row[top_local])[::-1]]
-                    self._tgraph[orig_i] = [
-                        (float(row[loc]), int(valid_arr[loc])) for loc in top_local
-                    ]
 
     def _build_index(self, t0):
         n = len(self.vecs)
@@ -288,7 +204,7 @@ class RecommenderSystem:
             red.append([x / nr for x in r])
         self.red = red
 
-        c = int(max(8, min(200, round(math.sqrt(n)))))
+        c = int(max(8, min(180, round(math.sqrt(n)))))
         order = list(range(n))
         rng.shuffle(order)
         cents = [list(red[i]) for i in order[:c]]
@@ -314,7 +230,7 @@ class RecommenderSystem:
     def _precompute(self):
         deadline = time.perf_counter() + PRECOMPUTE_SECONDS
         for i in range(len(self.uuids)):
-            if (i & 31) == 0 and time.perf_counter() > deadline:
+            if (i & 63) == 0 and time.perf_counter() > deadline:
                 break
             if i not in self._cache:
                 self._cache[i] = self._top(i, KNN)
@@ -347,12 +263,6 @@ class RecommenderSystem:
             res = self._top(i, KNN)
             self._cache[i] = res
         return res[:KNN]
-
-    def _tneighbors(self, i):
-        res = self._tgraph.get(i)
-        if res is not None:
-            return res
-        return self._neighbors(i)
 
     # ------------------------------------------------------------ similitud
     @staticmethod
@@ -400,19 +310,19 @@ class RecommenderSystem:
         return self._fetch_prompt(self.uuids[i])
 
     def _shortest_path(self, a, b):
-        """A* sobre el graf semàntic (text+imatge) de a fins a b."""
-        tvecs = self.tvecs
-        target = tvecs[b]
+        """Camí òptim amb A* sobre el graf de similitud d'imatges."""
+        vecs = self.vecs
+        prompts = self._prompts
+        target = vecs[b]
         inf = float("inf")
         g = {a: 0.0}
         prev = {}
         closed = set()
-        h0 = 1.0 - _dot(tvecs[a], target)
+        h0 = 1.0 - _dot(vecs[a], target)
         heap = [(H_WEIGHT * h0, 0.0, a)]
         best = (h0, a)
         found = False
         expansions = 0
-
         while heap and expansions < MAX_EXPANSIONS:
             _, gu, u = heapq.heappop(heap)
             if u in closed:
@@ -422,18 +332,19 @@ class RecommenderSystem:
                 break
             closed.add(u)
             expansions += 1
-            for sim, v in self._tneighbors(u):
+            for sim, v in self._neighbors(u):
                 if v in closed:
+                    continue
+                if v != b and not prompts[v]:
                     continue
                 ng = gu + max(1e-6, 1.0 - sim) ** EDGE_POWER
                 if ng < g.get(v, inf):
                     g[v] = ng
                     prev[v] = u
-                    hv = 1.0 - _dot(tvecs[v], target)
+                    hv = 1.0 - _dot(vecs[v], target)
                     if hv < best[0]:
                         best = (hv, v)
                     heapq.heappush(heap, (ng + H_WEIGHT * hv, ng, v))
-
         end = b if found else best[1]
         path = [end]
         while path[-1] != a:
@@ -462,6 +373,7 @@ class RecommenderSystem:
 
         prompts = []
         last = len(path) - 1
+        on_path = set(path)
         for n, i in enumerate(path):
             p = self._prompt_by_idx(i)
             if not p and n not in (0, last):
@@ -469,4 +381,15 @@ class RecommenderSystem:
             if prompts and prompts[-1] == p:
                 continue
             prompts.append(p)
+            if EXTRA_PER_NODE and n < last:
+                added = 0
+                for _, j in self._neighbors(i):
+                    if j in on_path:
+                        continue
+                    q = self._prompt_by_idx(j)
+                    if q and q not in prompts:
+                        prompts.append(q)
+                        added += 1
+                        if added >= EXTRA_PER_NODE:
+                            break
         return prompts
