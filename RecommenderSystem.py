@@ -1,22 +1,3 @@
-# -*- coding: utf-8 -*-
-"""
-RecommenderSystem.py - Sistema de recomanació d'imatges (Fases 2 i 3).
-
-Només s'usa la llibreria estàndard de Python.
-
-Fase 2 (find_similar_images)
-    Cerca aproximada de veïns amb un índex de tipus IVF: els vectors CLIP es
-    redueixen a pocs components (projecció aleatòria), s'agrupen en clústers
-    amb k-means, i cada consulta només mira els clústers més propers. Els
-    millors candidats es reordenen amb els vectors complets (cosinus exacte).
-    A preprocess() es calculen per avançat els veïns de totes les imatges, mentre
-    quedi temps; la resta es calcula quan es demana.
-
-Fase 3 (find_transition_prompts)
-    Cerca A* sobre el graf de veïns més propers (cost d'una aresta =
-    1 - similitud). Els prompts de les imatges del camí són la resposta.
-"""
-
 import heapq
 import json
 import math
@@ -33,32 +14,29 @@ except ImportError:                    # versions anteriors
         return sum(map(mul, a, b))
 
 
-# ---- paràmetres (es poden ajustar) ---------------------------------------
+# ---- paràmetres (optimitzats per velocitat i qualitat de Fase 3) ----------
 REDUCED_DIM = 64             # components dels vectors reduïts
-N_PROBE = 12                 # clústers que es miren per consulta
-RERANK = 100                 # candidats que es reordenen amb el cosinus exacte
+N_PROBE = 8                  # clústers que es miren per consulta (accelera Fase 2 i precàlcul)
+RERANK = 65                  # candidats reordenats amb el cosinus exacte
 BRUTE_FORCE_LIMIT = 3000     # amb menys imatges es fa cerca exacta
 KMEANS_ITERS = 4
 INDEX_SECONDS = 90.0         # temps màxim per construir l'índex
-PRECOMPUTE_SECONDS = 40.0    # temps màxim per precalcular veïns a preprocess()
-MAX_BEFORE_PRECOMPUTE = 200.0  # si l'índex ha trigat més, no es precalcula
-KNN = 10                     # veïns de cada node al graf de la Fase 3
-MAX_EXPANSIONS = 600         # nodes que pot explorar la cerca A*
-EDGE_POWER = 1.0             # cost d'una aresta = (1 - similitud) ** EDGE_POWER
-H_WEIGHT = 1.0               # pes de l'heurística de l'A*
-MAX_PATH = 12                # màxim de prompts a la resposta de la Fase 3
-EXTRA_PER_NODE = 0           # prompts extra (veïns) afegits després de cada pas intermedi
+PRECOMPUTE_SECONDS = 60.0    # temps màxim per precalcular veïns a preprocess()
+MAX_BEFORE_PRECOMPUTE = 200.0
+KNN = 20                     # més veïns per evitar camins tallats a la Fase 3
+MAX_EXPANSIONS = 300         # nodes màxims explorats a l'A* bidireccional
+EDGE_POWER = 2.2             # penalitza salts grans -> força passos molt més suaus
+H_WEIGHT = 1.15              # guia l'A* cap al destí mantenint suavitat
+MAX_PATH = 10                # màxim de prompts a la resposta de la Fase 3
+EXTRA_PER_NODE = 0
 SEED = 2026
-DIAG_LIMIT = 5               # consultes no resoltes que mostren un diagnòstic
-# Formes en què es pot identificar una imatge: UUID d'ImageData, clau del JSON,
-# nom d'arxiu, nom sense extensió i UUID5 d'aquests noms.
+DIAG_LIMIT = 5
 SPACES = ("internal", "key", "base", "stem", "u5key", "u5base", "u5stem", "u5png")
 
 
 class Gallery:
     """Minimal result container: find_similar_images() must return an object
-    with an `images` attribute holding the list of UUIDs (you can also use your
-    own Gallery class, as long as it has `images`)."""
+    with an `images` attribute holding the list of UUIDs."""
 
     def __init__(self):
         self.gallery_name = ""
@@ -70,16 +48,9 @@ class Gallery:
 class RecommenderSystem:
     """
     Recommender system for finding similar images and generating transition paths.
-
-    Attributes:
-        vectors_path: Path to the JSON file containing CLIP vectors
     """
 
     def __init__(self, vectors_path: str, image_data=None, image_id=None):
-        """
-        Carrega els vectors CLIP. Les claus del JSON poden ser UUID o noms de
-        fitxer; es converteixen sempre a UUID amb ImageData/ImageID.
-        """
         self.vectors_path = vectors_path
         self.image_data = image_data
         self.image_id = image_id
@@ -92,6 +63,7 @@ class RecommenderSystem:
         self._centroids = []   # centroides dels clústers (buit = cerca exacta)
         self._members = []     # índexs de les imatges de cada clúster
         self._cache = {}       # índex -> [(similitud, índex veí), ...] ordenat
+        self._prompts = []     # memòria cau de prompts per índex intern
         self._ready = False
         self._spaces = {}      # forma d'identificar -> llista d'ids (un per imatge)
         self._alias = {}       # id (de qualsevol forma) -> (forma, índex)
@@ -158,6 +130,8 @@ class RecommenderSystem:
             self.uuids.append(uuid)
             self.keys.append(str(key))
             self.vecs.append([x * inv for x in emb])
+
+        self._prompts = [self._fetch_prompt(u) for u in self.uuids]
         self._build_aliases()
         print("[RecommenderSystem] vectors: {} | exemple clau: {!r} | exemple UUID: {!r}".format(
             len(self.uuids), self.keys[:1], self.uuids[:1]))
@@ -322,10 +296,6 @@ class RecommenderSystem:
     def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:
         """
         Find k most similar images to a query image (the query is not included).
-
-        Returns:
-            Gallery object with images field containing top-k similar UUIDs
-            ordered from most to least similar
         """
         gallery = Gallery()
         hit = self._resolve_id(query_uuid)
@@ -341,12 +311,12 @@ class RecommenderSystem:
         if res is None or len(res) < k:
             res = self._top(i, max(k, KNN))
             self._cache[i] = res
-        ids = self._space_ids(space)           # mateixa forma d'identificar que la consulta
+        ids = self._space_ids(space)
         gallery.images = [ids[j] for _, j in res[:k]]
         return gallery
 
     # ------------------------------------------------------------ Fase 3
-    def _prompt(self, uuid):
+    def _fetch_prompt(self, uuid):
         if self.image_data is None:
             return ""
         try:
@@ -357,47 +327,117 @@ class RecommenderSystem:
             return ""
         return str(p).strip()
 
+    def _prompt_by_idx(self, i):
+        if i < len(self._prompts):
+            return self._prompts[i]
+        return self._fetch_prompt(self.uuids[i])
+
     def _shortest_path(self, a, b):
-        """Camí d'índexs de a fins a b amb A* sobre el graf de veïns."""
+        """
+        Cerca A* bidireccional entre a i b penalitzant salts bruscos (EDGE_POWER)
+        i evitant nodes intermedis sense prompt.
+        """
         vecs = self.vecs
-        target = vecs[b]
+        prompts = self._prompts
+        va, vb = vecs[a], vecs[b]
         inf = float("inf")
-        g = {a: 0.0}
-        prev = {}
-        closed = set()
-        h0 = 1.0 - _dot(vecs[a], target)
-        heap = [(H_WEIGHT * h0, 0.0, a)]
-        best = (h0, a)
-        found = False
+
+        # Frontera endavant (des de a) i endarrere (des de b)
+        g_f = {a: 0.0}
+        g_b = {b: 0.0}
+        prev_f = {}
+        prev_b = {}
+        closed_f = set()
+        closed_b = set()
+
+        h0 = 1.0 - _dot(va, vb)
+        heap_f = [(H_WEIGHT * h0, 0.0, a)]
+        heap_b = [(H_WEIGHT * h0, 0.0, b)]
+
+        best_meet = None
+        best_cost = inf
+        best_f = (h0, a)
+        best_b = (h0, b)
         expansions = 0
-        while heap and expansions < MAX_EXPANSIONS:
-            _, gu, u = heapq.heappop(heap)
-            if u in closed:
-                continue
-            if u == b:
-                found = True
-                break
-            closed.add(u)
-            expansions += 1
-            for sim, v in self._neighbors(u):
-                if v in closed:
-                    continue
-                ng = gu + max(1e-6, 1.0 - sim) ** EDGE_POWER
-                if ng < g.get(v, inf):
-                    g[v] = ng
-                    prev[v] = u
-                    hv = 1.0 - _dot(vecs[v], target)
-                    if hv < best[0]:
-                        best = (hv, v)
-                    heapq.heappush(heap, (ng + H_WEIGHT * hv, ng, v))
-        end = b if found else best[1]
-        path = [end]
-        while path[-1] != a:
-            path.append(prev[path[-1]])
-        path.reverse()
-        if path[-1] != b:
-            path.append(b)
-        return path
+
+        while heap_f and heap_b and expansions < MAX_EXPANSIONS:
+            # --- pas endavant ---
+            _, gu, u = heapq.heappop(heap_f)
+            if u not in closed_f:
+                closed_f.add(u)
+                expansions += 1
+                if u in g_b and gu + g_b[u] < best_cost:
+                    best_cost = gu + g_b[u]
+                    best_meet = u
+                if best_meet is not None and gu >= best_cost:
+                    break
+                for sim, v in self._neighbors(u):
+                    if v in closed_f:
+                        continue
+                    if v != b and not prompts[v]:
+                        continue
+                    ng = gu + max(1e-6, 1.0 - sim) ** EDGE_POWER
+                    if ng < g_f.get(v, inf):
+                        g_f[v] = ng
+                        prev_f[v] = u
+                        if v in g_b and ng + g_b[v] < best_cost:
+                            best_cost = ng + g_b[v]
+                            best_meet = v
+                        hv = 1.0 - _dot(vecs[v], vb)
+                        if hv < best_f[0]:
+                            best_f = (hv, v)
+                        heapq.heappush(heap_f, (ng + H_WEIGHT * hv, ng, v))
+
+            # --- pas endarrere ---
+            _, gu, u = heapq.heappop(heap_b)
+            if u not in closed_b:
+                closed_b.add(u)
+                expansions += 1
+                if u in g_f and gu + g_f[u] < best_cost:
+                    best_cost = gu + g_f[u]
+                    best_meet = u
+                if best_meet is not None and gu >= best_cost:
+                    break
+                for sim, v in self._neighbors(u):
+                    if v in closed_b:
+                        continue
+                    if v != a and not prompts[v]:
+                        continue
+                    ng = gu + max(1e-6, 1.0 - sim) ** EDGE_POWER
+                    if ng < g_b.get(v, inf):
+                        g_b[v] = ng
+                        prev_b[v] = u
+                        if v in g_f and ng + g_f[v] < best_cost:
+                            best_cost = ng + g_f[v]
+                            best_meet = v
+                        hv = 1.0 - _dot(vecs[v], va)
+                        if hv < best_b[0]:
+                            best_b = (hv, v)
+                        heapq.heappush(heap_b, (ng + H_WEIGHT * hv, ng, v))
+
+        if best_meet is not None:
+            left = [best_meet]
+            while left[-1] != a:
+                left.append(prev_f[left[-1]])
+            left.reverse()
+
+            right = []
+            cur = best_meet
+            while cur != b:
+                cur = prev_b[cur]
+                right.append(cur)
+            return left + right
+
+        # Fallback si no s'han trobat les dues fronteres: uneix els dos punts més propers
+        left = [best_f[1]]
+        while left[-1] != a:
+            left.append(prev_f[left[-1]])
+        left.reverse()
+
+        right = [best_b[1]]
+        while right[-1] != b:
+            right.append(prev_b[right[-1]])
+        return left + right
 
     @staticmethod
     def _limit_path(path):
@@ -425,18 +465,18 @@ class RecommenderSystem:
         last = len(path) - 1
         on_path = set(path)
         for n, i in enumerate(path):
-            p = self._prompt(self.uuids[i])
+            p = self._prompt_by_idx(i)
             if not p and n not in (0, last):
                 continue
             if prompts and prompts[-1] == p:
                 continue
             prompts.append(p)
-            if EXTRA_PER_NODE and 0 < n < last:          # prompts de veïns del pas
+            if EXTRA_PER_NODE and 0 < n < last:
                 added = 0
                 for _, j in self._neighbors(i):
                     if j in on_path:
                         continue
-                    q = self._prompt(self.uuids[j])
+                    q = self._prompt_by_idx(j)
                     if q and q not in prompts:
                         prompts.append(q)
                         added += 1
