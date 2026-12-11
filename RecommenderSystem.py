@@ -49,7 +49,8 @@ H_WEIGHT = 1.0               # pes de l'heurística de l'A*
 MAX_PATH = 12                # màxim de prompts a la resposta de la Fase 3
 EXTRA_PER_NODE = 0           # prompts extra (veïns) afegits després de cada pas intermedi
 PATH_MODE = "graph"          # "graph" = A* sobre veïns, "interp" = imatges properes a punts
-                             # interpolats entre origen i destí, "hybrid" = totes dues
+                             # interpolats entre origen i destí, "hybrid" = totes dues,
+                             # "interp_text" = com "interp" però amb els vectors de text
 INTERP_STEPS = 4             # imatges intermèdies als modes "interp" i "hybrid"
 SEED = 2026
 DIAG_LIMIT = 5               # consultes no resoltes que mostren un diagnòstic
@@ -91,6 +92,7 @@ class RecommenderSystem:
         self.keys = []         # clau original del JSON de cada imatge
         self.pos = {}          # UUID -> índex intern
         self.vecs = []         # vectors CLIP normalitzats (llistes de floats)
+        self.tvecs = []        # vectors de text normalitzats (None si no n'hi ha)
         self.red = []          # vectors reduïts i normalitzats
         self._centroids = []   # centroides dels clústers (buit = cerca exacta)
         self._members = []     # índexs de les imatges de cada clúster
@@ -161,6 +163,9 @@ class RecommenderSystem:
             self.uuids.append(uuid)
             self.keys.append(str(key))
             self.vecs.append([x * inv for x in emb])
+            temb = entry.get("text_embedding") if isinstance(entry, dict) else None
+            tnorm = math.sqrt(_dot(temb, temb)) if temb else 0.0
+            self.tvecs.append([x / tnorm for x in temb] if tnorm else None)
         self._build_aliases()
         print("[RecommenderSystem] vectors: {} | exemple clau: {!r} | exemple UUID: {!r}".format(
             len(self.uuids), self.keys[:1], self.uuids[:1]))
@@ -402,10 +407,13 @@ class RecommenderSystem:
             path.append(b)
         return path
 
-    def _interp_path(self, a, b):
+    def _interp_path(self, a, b, text=False):
         """Camí a, w1, ..., wm, b: cada wk és la imatge més propera al punt
-        interpolat entre els vectors d'a i b (a distància k/(m+1))."""
-        vecs = self.vecs
+        interpolat entre els vectors d'a i b (a distància k/(m+1)).
+        Amb text=True s'usen els vectors de text (si n'hi ha)."""
+        vecs = self.tvecs if text else self.vecs
+        if vecs[a] is None or vecs[b] is None:
+            vecs = self.vecs
         va, vb = vecs[a], vecs[b]
         used = {a, b}
         mids = []
@@ -413,8 +421,8 @@ class RecommenderSystem:
         for step in range(1, m + 1):
             t = step / (m + 1.0)
             w = [(1.0 - t) * x + t * y for x, y in zip(va, vb)]
-            best = max(((_dot(w, v), j) for j, v in enumerate(vecs) if j not in used),
-                       default=None)
+            best = max(((_dot(w, v), j) for j, v in enumerate(vecs)
+                        if v is not None and j not in used), default=None)
             if best is None:
                 break
             used.add(best[1])
@@ -456,6 +464,8 @@ class RecommenderSystem:
             path = [a]
         elif PATH_MODE == "interp":
             path = self._limit_path(self._interp_path(a, b))
+        elif PATH_MODE == "interp_text":
+            path = self._limit_path(self._interp_path(a, b, text=True))
         elif PATH_MODE == "hybrid":
             path = self._limit_path(self._hybrid_path(a, b))
         else:
