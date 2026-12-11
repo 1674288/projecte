@@ -3,6 +3,18 @@
 RecommenderSystem.py - Sistema de recomanació d'imatges (Fases 2 i 3).
 
 Només s'usa la llibreria estàndard de Python.
+
+Fase 2 (find_similar_images)
+    Cerca aproximada de veïns amb un índex de tipus IVF: els vectors CLIP es
+    redueixen a pocs components (projecció aleatòria), s'agrupen en clústers
+    amb k-means, i cada consulta només mira els clústers més propers. Els
+    millors candidats es reordenen amb els vectors complets (cosinus exacte).
+    A preprocess() es calculen per avançat els veïns de totes les imatges, mentre
+    quedi temps; la resta es calcula quan es demana.
+
+Fase 3 (find_transition_prompts)
+    Cerca A* sobre el graf de veïns més propers (cost d'una aresta =
+    1 - similitud). Els prompts de les imatges del camí són la resposta.
 """
 
 import heapq
@@ -21,31 +33,35 @@ except ImportError:                    # versions anteriors
         return sum(map(mul, a, b))
 
 
-# ---- paràmetres ajustats --------------------------------------------------
-REDUCED_DIM = 36             # x2 més ràpid en Python pur mantenint >99.7% precisió
+# ---- paràmetres (es poden ajustar) ---------------------------------------
+REDUCED_DIM = 64             # components dels vectors reduïts
 N_PROBE = 12                 # clústers que es miren per consulta
 RERANK = 100                 # candidats que es reordenen amb el cosinus exacte
 BRUTE_FORCE_LIMIT = 3000     # amb menys imatges es fa cerca exacta
-KMEANS_ITERS = 3
-INDEX_SECONDS = 45.0         # temps màxim per construir l'índex
-PRECOMPUTE_SECONDS = 75.0    # precalcula el graf complet perquè Fase 2 i 3 siguin instantànies
-MAX_BEFORE_PRECOMPUTE = 200.0
-KNN = 14                     # veïns de cada node al graf de la Fase 3
-MAX_EXPANSIONS = 900         # nodes que pot explorar la cerca A*
-EDGE_POWER = 1.5             # equilibri entre passos suaus i camí directe
+KMEANS_ITERS = 4
+INDEX_SECONDS = 90.0         # temps màxim per construir l'índex
+PRECOMPUTE_SECONDS = 40.0    # temps màxim per precalcular veïns a preprocess()
+MAX_BEFORE_PRECOMPUTE = 200.0  # si l'índex ha trigat més, no es precalcula
+KNN = 10                     # veïns de cada node al graf de la Fase 3
+MAX_EXPANSIONS = 600         # nodes que pot explorar la cerca A*
+EDGE_POWER = 1.0             # cost d'una aresta = (1 - similitud) ** EDGE_POWER
 H_WEIGHT = 1.0               # pes de l'heurística de l'A*
-MAX_PATH = 10                # màxim de nodes base abans d'enriquir
-EXTRA_PER_NODE = 1           # afegeix el prompt del veí més proper a cada pas intermedi
-PATH_MODE = "hybrid"         # combina A* sobre el graf + interpolació lineal semàntica
-INTERP_STEPS = 4             # imatges intermèdies per a la interpolació
+MAX_PATH = 12                # màxim de prompts a la resposta de la Fase 3
+EXTRA_PER_NODE = 0           # prompts extra (veïns) afegits després de cada pas intermedi
+PATH_MODE = "graph"          # "graph" = A* sobre veïns, "interp" = imatges properes a punts
+                             # interpolats entre origen i destí, "hybrid" = totes dues
+INTERP_STEPS = 4             # imatges intermèdies als modes "interp" i "hybrid"
 SEED = 2026
-DIAG_LIMIT = 5
+DIAG_LIMIT = 5               # consultes no resoltes que mostren un diagnòstic
+# Formes en què es pot identificar una imatge: UUID d'ImageData, clau del JSON,
+# nom d'arxiu, nom sense extensió i UUID5 d'aquests noms.
 SPACES = ("internal", "key", "base", "stem", "u5key", "u5base", "u5stem", "u5png")
 
 
 class Gallery:
     """Minimal result container: find_similar_images() must return an object
-    with an `images` attribute holding the list of UUIDs."""
+    with an `images` attribute holding the list of UUIDs (you can also use your
+    own Gallery class, as long as it has `images`)."""
 
     def __init__(self):
         self.gallery_name = ""
@@ -57,9 +73,16 @@ class Gallery:
 class RecommenderSystem:
     """
     Recommender system for finding similar images and generating transition paths.
+
+    Attributes:
+        vectors_path: Path to the JSON file containing CLIP vectors
     """
 
     def __init__(self, vectors_path: str, image_data=None, image_id=None):
+        """
+        Carrega els vectors CLIP. Les claus del JSON poden ser UUID o noms de
+        fitxer; es converteixen sempre a UUID amb ImageData/ImageID.
+        """
         self.vectors_path = vectors_path
         self.image_data = image_data
         self.image_id = image_id
@@ -69,11 +92,9 @@ class RecommenderSystem:
         self.pos = {}          # UUID -> índex intern
         self.vecs = []         # vectors CLIP normalitzats (llistes de floats)
         self.red = []          # vectors reduïts i normalitzats
-        self._proj = []        # matriu de projecció per a cerques interpolades ràpides
         self._centroids = []   # centroides dels clústers (buit = cerca exacta)
         self._members = []     # índexs de les imatges de cada clúster
         self._cache = {}       # índex -> [(similitud, índex veí), ...] ordenat
-        self._prompts = []     # memòria cau de prompts per índex intern
         self._ready = False
         self._spaces = {}      # forma d'identificar -> llista d'ids (un per imatge)
         self._alias = {}       # id (de qualsevol forma) -> (forma, índex)
@@ -140,8 +161,6 @@ class RecommenderSystem:
             self.uuids.append(uuid)
             self.keys.append(str(key))
             self.vecs.append([x * inv for x in emb])
-
-        self._prompts = [self._fetch_prompt(u) for u in self.uuids]
         self._build_aliases()
         print("[RecommenderSystem] vectors: {} | exemple clau: {!r} | exemple UUID: {!r}".format(
             len(self.uuids), self.keys[:1], self.uuids[:1]))
@@ -221,7 +240,6 @@ class RecommenderSystem:
 
         # 1) projecció aleatòria a rd components
         proj = [[rng.gauss(0.0, 1.0) for _ in range(dim)] for _ in range(rd)]
-        self._proj = proj
         red = []
         for v in self.vecs:
             r = [_dot(row, v) for row in proj]
@@ -286,7 +304,7 @@ class RecommenderSystem:
 
     def _neighbors(self, i):
         res = self._cache.get(i)
-        if res is None or len(res) < KNN:
+        if res is None:
             res = self._top(i, KNN)
             self._cache[i] = res
         return res[:KNN]
@@ -307,6 +325,10 @@ class RecommenderSystem:
     def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:
         """
         Find k most similar images to a query image (the query is not included).
+
+        Returns:
+            Gallery object with images field containing top-k similar UUIDs
+            ordered from most to least similar
         """
         gallery = Gallery()
         hit = self._resolve_id(query_uuid)
@@ -322,12 +344,12 @@ class RecommenderSystem:
         if res is None or len(res) < k:
             res = self._top(i, max(k, KNN))
             self._cache[i] = res
-        ids = self._space_ids(space)
+        ids = self._space_ids(space)           # mateixa forma d'identificar que la consulta
         gallery.images = [ids[j] for _, j in res[:k]]
         return gallery
 
     # ------------------------------------------------------------ Fase 3
-    def _fetch_prompt(self, uuid):
+    def _prompt(self, uuid):
         if self.image_data is None:
             return ""
         try:
@@ -338,39 +360,9 @@ class RecommenderSystem:
             return ""
         return str(p).strip()
 
-    def _prompt(self, i):
-        if i < len(self._prompts):
-            return self._prompts[i]
-        return self._fetch_prompt(self.uuids[i])
-
-    def _nearest_to_vec(self, w, used):
-        """Troba l'índex amb prompt més proper al vector interpolat w."""
-        vecs = self.vecs
-        prompts = self._prompts
-        if self._proj and self.red:
-            rq = [_dot(row, w) for row in self._proj]
-            nr = math.sqrt(_dot(rq, rq)) or 1.0
-            rq = [x / nr for x in rq]
-            top_red = heapq.nlargest(
-                150,
-                ((_dot(rq, r), j) for j, r in enumerate(self.red)
-                 if j not in used and prompts[j]),
-            )
-            if top_red:
-                best = max(((_dot(w, vecs[j]), j) for _, j in top_red), default=None)
-                return best[1] if best is not None else None
-
-        best = max(
-            ((_dot(w, v), j) for j, v in enumerate(vecs)
-             if j not in used and prompts[j]),
-            default=None,
-        )
-        return best[1] if best is not None else None
-
     def _shortest_path(self, a, b):
         """Camí d'índexs de a fins a b amb A* sobre el graf de veïns."""
         vecs = self.vecs
-        prompts = self._prompts
         target = vecs[b]
         inf = float("inf")
         g = {a: 0.0}
@@ -393,8 +385,6 @@ class RecommenderSystem:
             for sim, v in self._neighbors(u):
                 if v in closed:
                     continue
-                if v != b and not prompts[v]:
-                    continue
                 ng = gu + max(1e-6, 1.0 - sim) ** EDGE_POWER
                 if ng < g.get(v, inf):
                     g[v] = ng
@@ -413,7 +403,8 @@ class RecommenderSystem:
         return path
 
     def _interp_path(self, a, b):
-        """Camí a, w1, ..., wm, b amb les imatges més properes als punts interpolats."""
+        """Camí a, w1, ..., wm, b: cada wk és la imatge més propera al punt
+        interpolat entre els vectors d'a i b (a distància k/(m+1))."""
         vecs = self.vecs
         va, vb = vecs[a], vecs[b]
         used = {a, b}
@@ -422,11 +413,12 @@ class RecommenderSystem:
         for step in range(1, m + 1):
             t = step / (m + 1.0)
             w = [(1.0 - t) * x + t * y for x, y in zip(va, vb)]
-            j = self._nearest_to_vec(w, used)
-            if j is None:
+            best = max(((_dot(w, v), j) for j, v in enumerate(vecs) if j not in used),
+                       default=None)
+            if best is None:
                 break
-            used.add(j)
-            mids.append(j)
+            used.add(best[1])
+            mids.append(best[1])
         return [a] + mids + [b]
 
     def _hybrid_path(self, a, b):
@@ -436,6 +428,7 @@ class RecommenderSystem:
         nodes = set(self._shortest_path(a, b)) | set(self._interp_path(a, b))
         nodes.discard(a)
         nodes.discard(b)
+        # progrés: més a prop d'a que de b -> primer
         ordered = sorted(nodes, key=lambda i: _dot(vecs[i], vb) - _dot(vecs[i], va))
         return [a] + ordered + [b]
 
@@ -472,18 +465,18 @@ class RecommenderSystem:
         last = len(path) - 1
         on_path = set(path)
         for n, i in enumerate(path):
-            p = self._prompt(i)
+            p = self._prompt(self.uuids[i])
             if not p and n not in (0, last):
                 continue
             if prompts and prompts[-1] == p:
                 continue
             prompts.append(p)
-            if EXTRA_PER_NODE and 0 < n < last:
+            if EXTRA_PER_NODE and 0 < n < last:          # prompts de veïns del pas
                 added = 0
                 for _, j in self._neighbors(i):
                     if j in on_path:
                         continue
-                    q = self._prompt(j)
+                    q = self._prompt(self.uuids[j])
                     if q and q not in prompts:
                         prompts.append(q)
                         added += 1
