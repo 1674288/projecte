@@ -13,8 +13,9 @@ Fase 2 (find_similar_images)
     quedi temps; la resta es calcula quan es demana.
 
 Fase 3 (find_transition_prompts)
-    Cerca A* sobre el graf de veïns més propers precalculats (cost d'una aresta =
-    (1 - similitud) ** EDGE_POWER). Els prompts de les imatges del camí són la resposta.
+    Cerca A* dirigida sobre el graf de veïns més propers precalculats
+    (minimitzant el nombre de salts per obtenir transicions directes i netes).
+    Els prompts de les imatges del camí són la resposta.
 """
 
 import heapq
@@ -42,16 +43,14 @@ KMEANS_ITERS = 4
 INDEX_SECONDS = 90.0         # temps màxim per construir l'índex
 PRECOMPUTE_SECONDS = 350.0   # temps màxim per precalcular veïns a preprocess()
 MAX_BEFORE_PRECOMPUTE = 450.0  # si l'índex ha trigat més, no es precalcula
-KNN = 15                     # veïns de cada node al graf de la Fase 3
-MAX_EXPANSIONS = 600         # nodes que pot explorar la cerca A*
-EDGE_POWER = 1.2             # cost d'una aresta = (1 - similitud) ** EDGE_POWER
-H_WEIGHT = 1.0               # pes de l'heurística de l'A*
-MAX_PATH = 8                 # màxim de prompts a la resposta de la Fase 3
-EXTRA_PER_NODE = 0           # prompts extra (veïns) afegits després de cada pas intermedi
-PATH_MODE = "graph"          # "graph" = A* sobre veïns, "interp" = imatges properes a punts
-                             # interpolats entre origen i destí, "hybrid" = totes dues,
-                             # "interp_text" = com "interp" però amb els vectors de text
-INTERP_STEPS = 4             # imatges intermèdies als modes "interp" i "hybrid"
+KNN = 12                     # veïns de cada node al graf de la Fase 3
+MAX_EXPANSIONS = 120         # nodes màxims que explora l'A* (molt ràpid)
+EDGE_POWER = 0.0             # cost constant per salt -> camí més curt en passos
+H_WEIGHT = 1.5               # guia l'A* directament cap al destí
+MAX_PATH = 6                 # màxim de prompts a la resposta de la Fase 3
+EXTRA_PER_NODE = 0           # sense prompts extra laterals que dilueixin keywords
+PATH_MODE = "graph"          # "graph" = A* sobre veïns precalculats
+INTERP_STEPS = 4
 SEED = 2026
 DIAG_LIMIT = 5               # consultes no resoltes que mostren un diagnòstic
 # Formes en què es pot identificar una imatge: UUID d'ImageData, clau del JSON,
@@ -390,7 +389,8 @@ class RecommenderSystem:
             for sim, v in self._neighbors(u):
                 if v in closed:
                     continue
-                ng = gu + max(1e-6, 1.0 - sim) ** EDGE_POWER
+                step_cost = 1.0 if EDGE_POWER == 0.0 else max(1e-6, 1.0 - sim) ** EDGE_POWER
+                ng = gu + step_cost
                 if ng < g.get(v, inf):
                     g[v] = ng
                     prev[v] = u
@@ -436,7 +436,6 @@ class RecommenderSystem:
         nodes = set(self._shortest_path(a, b)) | set(self._interp_path(a, b))
         nodes.discard(a)
         nodes.discard(b)
-        # progrés: més a prop d'a que de b -> primer
         ordered = sorted(nodes, key=lambda i: _dot(vecs[i], vb) - _dot(vecs[i], va))
         return [a] + ordered + [b]
 
