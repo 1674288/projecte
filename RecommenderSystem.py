@@ -5,12 +5,12 @@ RecommenderSystem.py - Sistema de recomanació d'imatges (Fases 2 i 3).
 Només s'usa la llibreria estàndard de Python.
 
 Fase 2 (find_similar_images)
-    Cerca aproximada de veïns sobre image_embedding amb índex IVF + reordenació
-    exacta i precàlcul complet a preprocess().
+    Cerca aproximada de veïns amb un índex de tipus IVF + reordenació exacta
+    i precàlcul complet dels 10.000 nodes a preprocess().
 
 Fase 3 (find_transition_prompts)
-    Cerca A* sobre el graf de veïns semàntics de text (text_embedding) per
-    maximitzar la coherència de paraules clau entre els prompts del camí.
+    Cerca de camí òptim (Dijkstra / A*) sobre el graf de veïns més propers
+    d'image_embedding amb cost d'aresta (1 - similitud) ** EDGE_POWER.
 """
 
 import heapq
@@ -36,16 +36,16 @@ RERANK = 120                 # candidats que es reordenen amb el cosinus exacte
 BRUTE_FORCE_LIMIT = 3000     # amb menys imatges es fa cerca exacta
 KMEANS_ITERS = 4
 INDEX_SECONDS = 90.0         # temps màxim per construir l'índex
-PRECOMPUTE_SECONDS = 380.0   # temps màxim per precalcular veïns a preprocess()
-MAX_BEFORE_PRECOMPUTE = 480.0
-KNN = 15                     # veïns de cada node al graf de la Fase 3
-MAX_EXPANSIONS = 400         # nodes màxims que explora l'A*
-EDGE_POWER = 1.5             # cost d'una aresta = (1 - similitud) ** EDGE_POWER
-H_WEIGHT = 1.0               # pes de l'heurística de l'A*
-MAX_PATH = 7                 # màxim de prompts a la resposta de la Fase 3
-EXTRA_PER_NODE = 0
-PATH_MODE = "graph"
-INTERP_STEPS = 3
+PRECOMPUTE_SECONDS = 350.0   # precalcula els 10.000 nodes a preprocess()
+MAX_BEFORE_PRECOMPUTE = 450.0
+KNN = 20                     # veïns de cada node al graf de la Fase 3
+MAX_EXPANSIONS = 2500        # nodes que pot explorar Dijkstra/A* (molt ràpid en memòria)
+EDGE_POWER = 2.0             # penalitza salts bruscos -> transicions graduals
+H_WEIGHT = 0.0               # 0.0 = Dijkstra exacte (millor qualitat de camí)
+MAX_PATH = 12                # màxim de prompts a la resposta de la Fase 3
+EXTRA_PER_NODE = 0           # prompts extra (veïns) afegits després de cada pas
+PATH_MODE = "graph"          # "graph" = cerca sobre el graf precalculat
+INTERP_STEPS = 4
 SEED = 2026
 DIAG_LIMIT = 5
 SPACES = ("internal", "key", "base", "stem", "u5key", "u5base", "u5stem", "u5png")
@@ -72,13 +72,12 @@ class RecommenderSystem:
         self.uuids = []
         self.keys = []
         self.pos = {}
-        self.vecs = []         # image_embedding normalitzats (Fase 2)
-        self.tvecs = []        # text_embedding normalitzats (Fase 3)
-        self.red = []
+        self.vecs = []         # vectors CLIP normalitzats
+        self.tvecs = []        # vectors de text normalitzats (None si no n'hi ha)
+        self.red = []          # vectors reduïts i normalitzats
         self._centroids = []
         self._members = []
-        self._cache = {}       # caché veïns imatge (Fase 2)
-        self._tcache = {}      # caché veïns text (Fase 3)
+        self._cache = {}       # índex -> [(similitud, índex veí), ...] ordenat
         self._ready = False
         self._spaces = {}
         self._alias = {}
@@ -139,15 +138,13 @@ class RecommenderSystem:
             if not norm:
                 continue
             inv = 1.0 / norm
-            v_img = [x * inv for x in emb]
             self.pos[uuid] = len(self.uuids)
             self.uuids.append(uuid)
             self.keys.append(str(key))
-            self.vecs.append(v_img)
-
+            self.vecs.append([x * inv for x in emb])
             temb = entry.get("text_embedding") if isinstance(entry, dict) else None
             tnorm = math.sqrt(_dot(temb, temb)) if temb else 0.0
-            self.tvecs.append([x / tnorm for x in temb] if tnorm else v_img)
+            self.tvecs.append([x / tnorm for x in temb] if tnorm else None)
         self._build_aliases()
         print("[RecommenderSystem] vectors: {} | exemple clau: {!r} | exemple UUID: {!r}".format(
             len(self.uuids), self.keys[:1], self.uuids[:1]))
@@ -254,22 +251,13 @@ class RecommenderSystem:
 
     def _precompute(self):
         deadline = time.perf_counter() + PRECOMPUTE_SECONDS
-        n = len(self.uuids)
-        # 1) Precalcula veïns d'imatge per a la Fase 2 (100% dels nodes)
-        for i in range(n):
-            if (i & 31) == 0 and time.perf_counter() > deadline:
-                return
-            if i not in self._cache:
-                self._cache[i] = self._top(i, max(10, KNN))
-        # 2) Precalcula veïns semàntics de text per a la Fase 3
-        for i in range(n):
+        for i in range(len(self.uuids)):
             if (i & 31) == 0 and time.perf_counter() > deadline:
                 break
-            if i not in self._tcache:
-                self._tcache[i] = self._top_text(i, KNN)
+            if i not in self._cache:
+                self._cache[i] = self._top(i, KNN)
 
     def _top(self, i, k):
-        """Veïns més propers segons image_embedding (Fase 2)."""
         v = self.vecs[i]
         if not self._centroids:
             sims = [(_dot(v, w), j) for j, w in enumerate(self.vecs) if j != i]
@@ -291,18 +279,11 @@ class RecommenderSystem:
         exact = [(_dot(v, vecs[j]), j) for _, j in best]
         return heapq.nlargest(k, exact)
 
-    def _top_text(self, i, k):
-        """Veïns semàntics més propers segons text_embedding (Fase 3)."""
-        tv = self.tvecs[i]
-        tvecs = self.tvecs
-        sims = [(_dot(tv, w), j) for j, w in enumerate(tvecs) if j != i]
-        return heapq.nlargest(k, sims)
-
-    def _neighbors_text(self, i):
-        res = self._tcache.get(i)
+    def _neighbors(self, i):
+        res = self._cache.get(i)
         if res is None:
-            res = self._top_text(i, KNN)
-            self._tcache[i] = res
+            res = self._top(i, KNN)
+            self._cache[i] = res
         return res[:KNN]
 
     # ------------------------------------------------------------ similitud
@@ -346,16 +327,16 @@ class RecommenderSystem:
         return str(p).strip()
 
     def _shortest_path(self, a, b):
-        """Camí d'índexs de a fins a b amb A* sobre el graf semàntic de text."""
-        vecs = self.tvecs
+        """Camí d'índexs de a fins a b amb Dijkstra/A* sobre el graf de veïns."""
+        vecs = self.vecs
         target = vecs[b]
         inf = float("inf")
         g = {a: 0.0}
         prev = {}
         closed = set()
-        h0 = 1.0 - _dot(vecs[a], target)
+        h0 = (1.0 - _dot(vecs[a], target)) if H_WEIGHT else 0.0
         heap = [(H_WEIGHT * h0, 0.0, a)]
-        best = (h0, a)
+        best = (1.0 - _dot(vecs[a], target), a)
         found = False
         expansions = 0
         while heap and expansions < MAX_EXPANSIONS:
@@ -367,7 +348,7 @@ class RecommenderSystem:
                 break
             closed.add(u)
             expansions += 1
-            for sim, v in self._neighbors_text(u):
+            for sim, v in self._neighbors(u):
                 if v in closed:
                     continue
                 step_cost = 1.0 if EDGE_POWER == 0.0 else max(1e-6, 1.0 - sim) ** EDGE_POWER
@@ -375,9 +356,10 @@ class RecommenderSystem:
                 if ng < g.get(v, inf):
                     g[v] = ng
                     prev[v] = u
-                    hv = 1.0 - _dot(vecs[v], target)
-                    if hv < best[0]:
-                        best = (hv, v)
+                    dist_target = 1.0 - _dot(vecs[v], target)
+                    if dist_target < best[0]:
+                        best = (dist_target, v)
+                    hv = dist_target if H_WEIGHT else 0.0
                     heapq.heappush(heap, (ng + H_WEIGHT * hv, ng, v))
         end = b if found else best[1]
         path = [end]
@@ -388,8 +370,10 @@ class RecommenderSystem:
             path.append(b)
         return path
 
-    def _interp_path(self, a, b, text=True):
+    def _interp_path(self, a, b, text=False):
         vecs = self.tvecs if text else self.vecs
+        if vecs[a] is None or vecs[b] is None:
+            vecs = self.vecs
         va, vb = vecs[a], vecs[b]
         used = {a, b}
         mids = []
@@ -406,9 +390,9 @@ class RecommenderSystem:
         return [a] + mids + [b]
 
     def _hybrid_path(self, a, b):
-        vecs = self.tvecs
+        vecs = self.vecs
         va, vb = vecs[a], vecs[b]
-        nodes = set(self._shortest_path(a, b)) | set(self._interp_path(a, b, text=True))
+        nodes = set(self._shortest_path(a, b)) | set(self._interp_path(a, b))
         nodes.discard(a)
         nodes.discard(b)
         ordered = sorted(nodes, key=lambda i: _dot(vecs[i], vb) - _dot(vecs[i], va))
@@ -432,7 +416,7 @@ class RecommenderSystem:
         if a == b:
             path = [a]
         elif PATH_MODE == "interp":
-            path = self._limit_path(self._interp_path(a, b, text=False))
+            path = self._limit_path(self._interp_path(a, b))
         elif PATH_MODE == "interp_text":
             path = self._limit_path(self._interp_path(a, b, text=True))
         elif PATH_MODE == "hybrid":
@@ -452,7 +436,7 @@ class RecommenderSystem:
             prompts.append(p)
             if EXTRA_PER_NODE and 0 < n < last:
                 added = 0
-                for _, j in self._neighbors_text(i):
+                for _, j in self._neighbors(i):
                     if j in on_path:
                         continue
                     q = self._prompt(self.uuids[j])
