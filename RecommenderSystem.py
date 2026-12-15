@@ -13,8 +13,8 @@ Fase 2 (find_similar_images)
     quedi temps; la resta es calcula quan es demana.
 
 Fase 3 (find_transition_prompts)
-    Cerca híbrida (A* sobre el graf de veïns més propers + interpolació
-    semàntica imatge-text). Els prompts de les imatges del camí són la resposta.
+    Cerca A* sobre el graf de veïns més propers precalculats (cost d'una aresta =
+    (1 - similitud) ** EDGE_POWER). Els prompts de les imatges del camí són la resposta.
 """
 
 import heapq
@@ -42,16 +42,16 @@ KMEANS_ITERS = 4
 INDEX_SECONDS = 90.0         # temps màxim per construir l'índex
 PRECOMPUTE_SECONDS = 350.0   # temps màxim per precalcular veïns a preprocess()
 MAX_BEFORE_PRECOMPUTE = 450.0  # si l'índex ha trigat més, no es precalcula
-KNN = 25                     # veïns de cada node al graf de la Fase 3
-MAX_EXPANSIONS = 1200        # nodes que pot explorar la cerca A*
-EDGE_POWER = 2.5             # cost d'una aresta = (1 - similitud) ** EDGE_POWER
+KNN = 15                     # veïns de cada node al graf de la Fase 3
+MAX_EXPANSIONS = 600         # nodes que pot explorar la cerca A*
+EDGE_POWER = 1.2             # cost d'una aresta = (1 - similitud) ** EDGE_POWER
 H_WEIGHT = 1.0               # pes de l'heurística de l'A*
-MAX_PATH = 12                # màxim de prompts a la resposta de la Fase 3
-EXTRA_PER_NODE = 1           # prompts extra (veïns) afegits després de cada pas intermedi
-PATH_MODE = "hybrid"         # "graph" = A* sobre veïns, "interp" = imatges properes a punts
+MAX_PATH = 8                 # màxim de prompts a la resposta de la Fase 3
+EXTRA_PER_NODE = 0           # prompts extra (veïns) afegits després de cada pas intermedi
+PATH_MODE = "graph"          # "graph" = A* sobre veïns, "interp" = imatges properes a punts
                              # interpolats entre origen i destí, "hybrid" = totes dues,
                              # "interp_text" = com "interp" però amb els vectors de text
-INTERP_STEPS = 5             # imatges intermèdies als modes "interp" i "hybrid"
+INTERP_STEPS = 4             # imatges intermèdies als modes "interp" i "hybrid"
 SEED = 2026
 DIAG_LIMIT = 5               # consultes no resoltes que mostren un diagnòstic
 # Formes en què es pot identificar una imatge: UUID d'ImageData, clau del JSON,
@@ -91,9 +91,8 @@ class RecommenderSystem:
         self.uuids = []        # UUID de cada imatge (posició = índex intern)
         self.keys = []         # clau original del JSON de cada imatge
         self.pos = {}          # UUID -> índex intern
-        self.vecs = []         # vectors CLIP d'imatge normalitzats
+        self.vecs = []         # vectors CLIP normalitzats (llistes de floats)
         self.tvecs = []        # vectors de text normalitzats (None si no n'hi ha)
-        self.joint = []        # vectors combinats (imatge + text) normalitzats
         self.red = []          # vectors reduïts i normalitzats
         self._centroids = []   # centroides dels clústers (buit = cerca exacta)
         self._members = []     # índexs de les imatges de cada clúster
@@ -160,25 +159,13 @@ class RecommenderSystem:
             if not norm:
                 continue
             inv = 1.0 / norm
-            v_img = [x * inv for x in emb]
-
-            temb = entry.get("text_embedding") if isinstance(entry, dict) else None
-            tnorm = math.sqrt(_dot(temb, temb)) if temb else 0.0
-            if tnorm and len(temb) == len(emb):
-                v_txt = [x / tnorm for x in temb]
-                comb = [0.5 * a + 0.5 * b for a, b in zip(v_img, v_txt)]
-                cnorm = math.sqrt(_dot(comb, comb)) or 1.0
-                v_joint = [x / cnorm for x in comb]
-            else:
-                v_txt = None
-                v_joint = v_img
-
             self.pos[uuid] = len(self.uuids)
             self.uuids.append(uuid)
             self.keys.append(str(key))
-            self.vecs.append(v_img)
-            self.tvecs.append(v_txt)
-            self.joint.append(v_joint)
+            self.vecs.append([x * inv for x in emb])
+            temb = entry.get("text_embedding") if isinstance(entry, dict) else None
+            tnorm = math.sqrt(_dot(temb, temb)) if temb else 0.0
+            self.tvecs.append([x / tnorm for x in temb] if tnorm else None)
         self._build_aliases()
         print("[RecommenderSystem] vectors: {} | exemple clau: {!r} | exemple UUID: {!r}".format(
             len(self.uuids), self.keys[:1], self.uuids[:1]))
@@ -380,7 +367,7 @@ class RecommenderSystem:
 
     def _shortest_path(self, a, b):
         """Camí d'índexs de a fins a b amb A* sobre el graf de veïns."""
-        vecs = self.joint
+        vecs = self.vecs
         target = vecs[b]
         inf = float("inf")
         g = {a: 0.0}
@@ -400,10 +387,9 @@ class RecommenderSystem:
                 break
             closed.add(u)
             expansions += 1
-            for _, v in self._neighbors(u):
+            for sim, v in self._neighbors(u):
                 if v in closed:
                     continue
-                sim = _dot(vecs[u], vecs[v])
                 ng = gu + max(1e-6, 1.0 - sim) ** EDGE_POWER
                 if ng < g.get(v, inf):
                     g[v] = ng
@@ -423,10 +409,11 @@ class RecommenderSystem:
 
     def _interp_path(self, a, b, text=False):
         """Camí a, w1, ..., wm, b: cada wk és la imatge més propera al punt
-        interpolat entre els vectors d'a i b (a distància k/(m+1))."""
-        vecs = self.tvecs if text else self.joint
+        interpolat entre els vectors d'a i b (a distància k/(m+1)).
+        Amb text=True s'usen els vectors de text (si n'hi ha)."""
+        vecs = self.tvecs if text else self.vecs
         if vecs[a] is None or vecs[b] is None:
-            vecs = self.joint
+            vecs = self.vecs
         va, vb = vecs[a], vecs[b]
         used = {a, b}
         mids = []
@@ -444,7 +431,7 @@ class RecommenderSystem:
 
     def _hybrid_path(self, a, b):
         """Nodes del camí A* i de la interpolació, ordenats d'a cap a b."""
-        vecs = self.joint
+        vecs = self.vecs
         va, vb = vecs[a], vecs[b]
         nodes = set(self._shortest_path(a, b)) | set(self._interp_path(a, b))
         nodes.discard(a)
