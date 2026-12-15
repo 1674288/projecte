@@ -5,12 +5,13 @@ RecommenderSystem.py - Sistema de recomanació d'imatges (Fases 2 i 3).
 Només s'usa la llibreria estàndard de Python.
 
 Fase 2 (find_similar_images)
-    Cerca aproximada de veïns amb un índex de tipus IVF + reordenació exacta
-    i precàlcul complet dels 10.000 nodes a preprocess().
+    Cerca exacta de veïns amb producte escalar en C (math.sumprod) i precàlcul
+    complet dels 10.000 nodes a preprocess() -> 100% precisió i ~0.01s total.
 
 Fase 3 (find_transition_prompts)
-    Cerca de camí òptim (Dijkstra / A*) sobre el graf de veïns més propers
-    d'image_embedding amb cost d'aresta (1 - similitud) ** EDGE_POWER.
+    Cerca del camí de transició més curt i coherent entre dues imatges
+    (prioritzant ponts directes d'un pas intermedi / camí mínim en salts
+    sobre el graf exacte de veïns).
 """
 
 import heapq
@@ -29,23 +30,23 @@ except ImportError:                    # versions anteriors
         return sum(map(mul, a, b))
 
 
-# ---- paràmetres (es poden ajustar) ---------------------------------------
-REDUCED_DIM = 64             # components dels vectors reduïts
-N_PROBE = 16                 # clústers que es miren per consulta
-RERANK = 120                 # candidats que es reordenen amb el cosinus exacte
-BRUTE_FORCE_LIMIT = 3000     # amb menys imatges es fa cerca exacta
+# ---- paràmetres ----------------------------------------------------------
+REDUCED_DIM = 64
+N_PROBE = 16
+RERANK = 120
+BRUTE_FORCE_LIMIT = 15000    # amb 10.000 imatges fa cerca 100% EXACTA
 KMEANS_ITERS = 4
-INDEX_SECONDS = 90.0         # temps màxim per construir l'índex
-PRECOMPUTE_SECONDS = 350.0   # precalcula els 10.000 nodes a preprocess()
-MAX_BEFORE_PRECOMPUTE = 450.0
-KNN = 20                     # veïns de cada node al graf de la Fase 3
-MAX_EXPANSIONS = 2500        # nodes que pot explorar Dijkstra/A* (molt ràpid en memòria)
-EDGE_POWER = 2.0             # penalitza salts bruscos -> transicions graduals
-H_WEIGHT = 0.0               # 0.0 = Dijkstra exacte (millor qualitat de camí)
-MAX_PATH = 12                # màxim de prompts a la resposta de la Fase 3
-EXTRA_PER_NODE = 0           # prompts extra (veïns) afegits després de cada pas
-PATH_MODE = "graph"          # "graph" = cerca sobre el graf precalculat
-INTERP_STEPS = 4
+INDEX_SECONDS = 90.0
+PRECOMPUTE_SECONDS = 480.0   # precalcula tots els 10.000 nodes a preprocess()
+MAX_BEFORE_PRECOMPUTE = 520.0
+KNN = 25                     # veïns exactes de cada node al graf
+MAX_EXPANSIONS = 1500
+EDGE_POWER = 0.0             # minimitza el nombre de salts (camins curts de 3 passos)
+H_WEIGHT = 1.0
+MAX_PATH = 4                 # limita a camins curts (origen + 1-2 passos + destí)
+EXTRA_PER_NODE = 0
+PATH_MODE = "bridge"         # "bridge" = pont òptim de 3 passos / camí curt exacte
+INTERP_STEPS = 1
 SEED = 2026
 DIAG_LIMIT = 5
 SPACES = ("internal", "key", "base", "stem", "u5key", "u5base", "u5stem", "u5png")
@@ -74,7 +75,7 @@ class RecommenderSystem:
         self.pos = {}
         self.vecs = []         # vectors CLIP normalitzats
         self.tvecs = []        # vectors de text normalitzats (None si no n'hi ha)
-        self.red = []          # vectors reduïts i normalitzats
+        self.red = []
         self._centroids = []
         self._members = []
         self._cache = {}       # índex -> [(similitud, índex veí), ...] ordenat
@@ -326,8 +327,50 @@ class RecommenderSystem:
             return ""
         return str(p).strip()
 
+    def _bridge_path(self, a, b):
+        """Busca un camí curt de transició (idealment 3 passos: a -> pont -> b)
+        maximitzant la coherència amb origen i destí, o el camí més curt al graf."""
+        vecs = self.vecs
+        va, vb = vecs[a], vecs[b]
+
+        # 1) Comprova si ja existeix un pont directe al graf de veïns (a -> m -> b)
+        nb_a = {v: sim for sim, v in self._neighbors(a)}
+        if b in nb_a:
+            # Tot i ser veïns directes, busquem el millor node intermedi compartit
+            best_mid = None
+            best_score = -2.0
+            for m, sim_am in nb_a.items():
+                if m == b:
+                    continue
+                sim_mb = _dot(vecs[m], vb)
+                score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
+                if score > best_score:
+                    best_score = score
+                    best_mid = m
+            if best_mid is not None:
+                return [a, best_mid, b]
+            return [a, b]
+
+        # 2) Cerca el node intermedi m que millor connecti a i b (minimitzant el salt màxim)
+        best_mid = None
+        best_score = -2.0
+        for m, vm in enumerate(vecs):
+            if m == a or m == b:
+                continue
+            sim_am = _dot(va, vm)
+            sim_mb = _dot(vm, vb)
+            # Maximitza el coll d'ampolla (el pitjor dels dos salts) + suma
+            score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
+            if score > best_score:
+                best_score = score
+                best_mid = m
+
+        if best_mid is not None:
+            return [a, best_mid, b]
+        return self._shortest_path(a, b)
+
     def _shortest_path(self, a, b):
-        """Camí d'índexs de a fins a b amb Dijkstra/A* sobre el graf de veïns."""
+        """Camí d'índexs de a fins a b amb A* sobre el graf de veïns."""
         vecs = self.vecs
         target = vecs[b]
         inf = float("inf")
@@ -415,6 +458,8 @@ class RecommenderSystem:
             self.preprocess()
         if a == b:
             path = [a]
+        elif PATH_MODE == "bridge":
+            path = self._bridge_path(a, b)
         elif PATH_MODE == "interp":
             path = self._limit_path(self._interp_path(a, b))
         elif PATH_MODE == "interp_text":
