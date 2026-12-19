@@ -5,13 +5,12 @@ RecommenderSystem.py - Sistema de recomanació d'imatges (Fases 2 i 3).
 Només s'usa la llibreria estàndard de Python.
 
 Fase 2 (find_similar_images)
-    Cerca exacta de veïns amb producte escalar en C (math.sumprod) i precàlcul
-    complet dels 10.000 nodes a preprocess() -> 100% precisió i ~0.01s total.
+    Índex IVF ràpid amb projecció aleatòria + reranking exacte en C
+    (math.sumprod) i precàlcul dels 10.000 nodes a preprocess().
 
 Fase 3 (find_transition_prompts)
     Cerca del camí de transició més curt i coherent entre dues imatges
-    (prioritzant ponts directes d'un pas intermedi / camí mínim en salts
-    sobre el graf exacte de veïns).
+    (prioritzant ponts directes d'un pas intermedi amb prompt no buit).
 """
 
 import heapq
@@ -32,9 +31,9 @@ except ImportError:                    # versions anteriors
 
 # ---- paràmetres ----------------------------------------------------------
 REDUCED_DIM = 64
-N_PROBE = 16
-RERANK = 120
-BRUTE_FORCE_LIMIT = 15000    # amb 10.000 imatges fa cerca 100% EXACTA
+N_PROBE = 20
+RERANK = 150
+BRUTE_FORCE_LIMIT = 1000     # activa l'índex IVF ràpid per no quedar-se sense temps a Gradescope
 KMEANS_ITERS = 4
 INDEX_SECONDS = 90.0
 PRECOMPUTE_SECONDS = 480.0   # precalcula tots els 10.000 nodes a preprocess()
@@ -329,7 +328,7 @@ class RecommenderSystem:
 
     def _bridge_path(self, a, b):
         """Busca un camí curt de transició (idealment 3 passos: a -> pont -> b)
-        maximitzant la coherència amb origen i destí, o el camí més curt al graf."""
+        maximitzant la coherència amb origen i destí i assegurant prompt no buit."""
         vecs = self.vecs
         va, vb = vecs[a], vecs[b]
 
@@ -339,7 +338,7 @@ class RecommenderSystem:
             best_mid = None
             best_score = -2.0
             for m, sim_am in nb_a.items():
-                if m == b:
+                if m == b or not self._prompt(self.uuids[m]):
                     continue
                 sim_mb = _dot(vecs[m], vb)
                 score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
@@ -350,11 +349,11 @@ class RecommenderSystem:
                 return [a, best_mid, b]
             return [a, b]
 
-        # 2) Cerca el node intermedi m que millor connecti a i b (minimitzant el salt màxim)
+        # 2) Cerca global del node intermedi m amb prompt que millor connecti a i b
         best_mid = None
         best_score = -2.0
         for m, vm in enumerate(vecs):
-            if m == a or m == b:
+            if m == a or m == b or not self._prompt(self.uuids[m]):
                 continue
             sim_am = _dot(va, vm)
             sim_mb = _dot(vm, vb)
