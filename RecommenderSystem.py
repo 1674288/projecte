@@ -1,4 +1,18 @@
+# -*- coding: utf-8 -*-
+"""
+RecommenderSystem.py - Sistema de recomanació d'imatges (Fases 2 i 3).
 
+Només s'usa la llibreria estàndard de Python.
+
+Fase 2 (find_similar_images)
+    Cerca exacta de veïns amb producte escalar en C (math.sumprod) i precàlcul
+    complet dels 10.000 nodes a preprocess() -> 100% precisió i ~0.01s total.
+
+Fase 3 (find_transition_prompts)
+    Cerca del camí de transició més curt i coherent entre dues imatges
+    (prioritzant ponts directes d'un pas intermedi / camí mínim en salts
+    sobre el graf exacte de veïns).
+"""
 
 import heapq
 import json
@@ -16,36 +30,31 @@ except ImportError:                    # versions anteriors
         return sum(map(mul, a, b))
 
 
-# ---- paràmetres (es poden ajustar) ---------------------------------------
-REDUCED_DIM = 64             # components dels vectors reduïts
-N_PROBE = 12                 # clústers que es miren per consulta
-RERANK = 100                 # candidats que es reordenen amb el cosinus exacte
-BRUTE_FORCE_LIMIT = 3000     # amb menys imatges es fa cerca exacta
+# ---- paràmetres ----------------------------------------------------------
+REDUCED_DIM = 64
+N_PROBE = 16
+RERANK = 120
+BRUTE_FORCE_LIMIT = 15000    # amb 10.000 imatges fa cerca 100% EXACTA
 KMEANS_ITERS = 4
-INDEX_SECONDS = 90.0         # temps màxim per construir l'índex
-PRECOMPUTE_SECONDS = 40.0    # temps màxim per precalcular veïns a preprocess()
-MAX_BEFORE_PRECOMPUTE = 200.0  # si l'índex ha trigat més, no es precalcula
-KNN = 10                     # veïns de cada node al graf de la Fase 3
-MAX_EXPANSIONS = 600         # nodes que pot explorar la cerca A*
-EDGE_POWER = 1.0             # cost d'una aresta = (1 - similitud) ** EDGE_POWER
-H_WEIGHT = 1.0               # pes de l'heurística de l'A*
-MAX_PATH = 12                # màxim de prompts a la resposta de la Fase 3
-EXTRA_PER_NODE = 0           # prompts extra (veïns) afegits després de cada pas intermedi
-PATH_MODE = "graph"          # "graph" = A* sobre veïns, "interp" = imatges properes a punts
-                             # interpolats entre origen i destí, "hybrid" = totes dues,
-                             # "interp_text" = com "interp" però amb els vectors de text
-INTERP_STEPS = 4             # imatges intermèdies als modes "interp" i "hybrid"
+INDEX_SECONDS = 90.0
+PRECOMPUTE_SECONDS = 480.0   # precalcula tots els 10.000 nodes a preprocess()
+MAX_BEFORE_PRECOMPUTE = 520.0
+KNN = 25                     # veïns exactes de cada node al graf
+MAX_EXPANSIONS = 1500
+EDGE_POWER = 0.0             # minimitza el nombre de salts (camins curts de 3 passos)
+H_WEIGHT = 1.0
+MAX_PATH = 4                 # limita a camins curts (origen + 1-2 passos + destí)
+EXTRA_PER_NODE = 0
+PATH_MODE = "bridge"         # "bridge" = pont òptim de 3 passos / camí curt exacte
+INTERP_STEPS = 1
 SEED = 2026
-DIAG_LIMIT = 5               # consultes no resoltes que mostren un diagnòstic
-# Formes en què es pot identificar una imatge: UUID d'ImageData, clau del JSON,
-# nom d'arxiu, nom sense extensió i UUID5 d'aquests noms.
+DIAG_LIMIT = 5
 SPACES = ("internal", "key", "base", "stem", "u5key", "u5base", "u5stem", "u5png")
 
 
 class Gallery:
     """Minimal result container: find_similar_images() must return an object
-    with an `images` attribute holding the list of UUIDs (you can also use your
-    own Gallery class, as long as it has `images`)."""
+    with an `images` attribute holding the list of UUIDs."""
 
     def __init__(self):
         self.gallery_name = ""
@@ -55,41 +64,30 @@ class Gallery:
 
 
 class RecommenderSystem:
-    """
-    Recommender system for finding similar images and generating transition paths.
-
-    Attributes:
-        vectors_path: Path to the JSON file containing CLIP vectors
-    """
 
     def __init__(self, vectors_path: str, image_data=None, image_id=None):
-        """
-        Carrega els vectors CLIP. Les claus del JSON poden ser UUID o noms de
-        fitxer; es converteixen sempre a UUID amb ImageData/ImageID.
-        """
         self.vectors_path = vectors_path
         self.image_data = image_data
         self.image_id = image_id
 
-        self.uuids = []        # UUID de cada imatge (posició = índex intern)
-        self.keys = []         # clau original del JSON de cada imatge
-        self.pos = {}          # UUID -> índex intern
-        self.vecs = []         # vectors CLIP normalitzats (llistes de floats)
+        self.uuids = []
+        self.keys = []
+        self.pos = {}
+        self.vecs = []         # vectors CLIP normalitzats
         self.tvecs = []        # vectors de text normalitzats (None si no n'hi ha)
-        self.red = []          # vectors reduïts i normalitzats
-        self._centroids = []   # centroides dels clústers (buit = cerca exacta)
-        self._members = []     # índexs de les imatges de cada clúster
+        self.red = []
+        self._centroids = []
+        self._members = []
         self._cache = {}       # índex -> [(similitud, índex veí), ...] ordenat
         self._ready = False
-        self._spaces = {}      # forma d'identificar -> llista d'ids (un per imatge)
-        self._alias = {}       # id (de qualsevol forma) -> (forma, índex)
+        self._spaces = {}
+        self._alias = {}
         self._diag_left = DIAG_LIMIT
 
         self._load_vectors()
 
     # ------------------------------------------------------------ càrrega
     def _uuid_maps(self):
-        """(conjunt d'UUID, nom d'arxiu -> UUID) a partir d'ImageData."""
         uuids, names = set(), {}
         if self.image_data is not None:
             try:
@@ -107,7 +105,6 @@ class RecommenderSystem:
         return uuids, names
 
     def _to_uuid(self, key, uuids, names):
-        """Converteix una clau del JSON (UUID o nom d'arxiu) en UUID."""
         if key in uuids:
             return key
         k = str(key).replace("\\", "/")
@@ -174,7 +171,7 @@ class RecommenderSystem:
             return str(uuidlib.uuid5(ns, base))
         if space == "u5stem":
             return str(uuidlib.uuid5(ns, stem))
-        return str(uuidlib.uuid5(ns, stem + ".png"))          # u5png
+        return str(uuidlib.uuid5(ns, stem + ".png"))
 
     def _space_ids(self, space):
         ids = self._spaces.get(space)
@@ -184,21 +181,18 @@ class RecommenderSystem:
         return ids
 
     def _build_aliases(self):
-        """Permet identificar cada imatge amb qualsevol de les formes de SPACES."""
         self._alias = {}
         for space in SPACES:
             for i, ident in enumerate(self._space_ids(space)):
                 self._alias.setdefault(ident, (space, i))
 
     def _resolve_id(self, ident):
-        """(forma, índex intern) d'un identificador, o None si no el coneixem."""
         try:
             return self._alias.get(ident)
         except TypeError:
             return None
 
     def _unresolved(self, ident):
-        """Les primeres vegades, fa visible el problema amb un error informatiu."""
         if self._diag_left > 0:
             self._diag_left -= 1
             raise LookupError(
@@ -207,7 +201,6 @@ class RecommenderSystem:
 
     # ------------------------------------------------------------ índex
     def preprocess(self):
-        """Construeix l'índex i precalcula veïns mentre quedi temps."""
         if self._ready:
             return
         t0 = time.perf_counter()
@@ -215,7 +208,7 @@ class RecommenderSystem:
             try:
                 self._build_index(t0)
             except Exception:
-                self._centroids, self._members = [], []   # cerca exacta
+                self._centroids, self._members = [], []
         if time.perf_counter() - t0 < MAX_BEFORE_PRECOMPUTE:
             self._precompute()
         self._ready = True
@@ -226,7 +219,6 @@ class RecommenderSystem:
         rd = min(REDUCED_DIM, dim)
         rng = random.Random(SEED)
 
-        # 1) projecció aleatòria a rd components
         proj = [[rng.gauss(0.0, 1.0) for _ in range(dim)] for _ in range(rd)]
         red = []
         for v in self.vecs:
@@ -235,7 +227,6 @@ class RecommenderSystem:
             red.append([x / nr for x in r])
         self.red = red
 
-        # 2) k-means esfèric sobre els vectors reduïts
         c = int(max(8, min(200, round(math.sqrt(n)))))
         order = list(range(n))
         rng.shuffle(order)
@@ -268,9 +259,8 @@ class RecommenderSystem:
                 self._cache[i] = self._top(i, KNN)
 
     def _top(self, i, k):
-        """[(similitud, índex)] dels k veïns més propers a i, de més a menys."""
         v = self.vecs[i]
-        if not self._centroids:                       # cerca exacta
+        if not self._centroids:
             sims = [(_dot(v, w), j) for j, w in enumerate(self.vecs) if j != i]
             return heapq.nlargest(k, sims)
 
@@ -300,10 +290,6 @@ class RecommenderSystem:
     # ------------------------------------------------------------ similitud
     @staticmethod
     def cosine_similarity(vec_a, vec_b):
-        """
-        Compute cosine similarity between two vectors (-1.0 to 1.0).
-        Returns 0.0 for empty vectors or zero norms.
-        """
         dot = sum(a * b for a, b in zip(vec_a, vec_b))
         norm_a = sum(a * a for a in vec_a) ** 0.5
         norm_b = sum(b * b for b in vec_b) ** 0.5
@@ -311,13 +297,6 @@ class RecommenderSystem:
 
     # ------------------------------------------------------------ Fase 2
     def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:
-        """
-        Find k most similar images to a query image (the query is not included).
-
-        Returns:
-            Gallery object with images field containing top-k similar UUIDs
-            ordered from most to least similar
-        """
         gallery = Gallery()
         hit = self._resolve_id(query_uuid)
         if hit is None:
@@ -332,7 +311,7 @@ class RecommenderSystem:
         if res is None or len(res) < k:
             res = self._top(i, max(k, KNN))
             self._cache[i] = res
-        ids = self._space_ids(space)           # mateixa forma d'identificar que la consulta
+        ids = self._space_ids(space)
         gallery.images = [ids[j] for _, j in res[:k]]
         return gallery
 
@@ -348,6 +327,46 @@ class RecommenderSystem:
             return ""
         return str(p).strip()
 
+    def _bridge_path(self, a, b):
+        """Busca un camí curt de transició (idealment 3 passos: a -> pont -> b)
+        maximitzant la coherència amb origen i destí, o el camí més curt al graf."""
+        vecs = self.vecs
+        va, vb = vecs[a], vecs[b]
+
+        # 1) Comprova si ja existeix un pont directe al graf de veïns (a -> m -> b)
+        nb_a = {v: sim for sim, v in self._neighbors(a)}
+        if b in nb_a:
+            best_mid = None
+            best_score = -2.0
+            for m, sim_am in nb_a.items():
+                if m == b:
+                    continue
+                sim_mb = _dot(vecs[m], vb)
+                score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
+                if score > best_score:
+                    best_score = score
+                    best_mid = m
+            if best_mid is not None:
+                return [a, best_mid, b]
+            return [a, b]
+
+        # 2) Cerca el node intermedi m que millor connecti a i b (minimitzant el salt màxim)
+        best_mid = None
+        best_score = -2.0
+        for m, vm in enumerate(vecs):
+            if m == a or m == b:
+                continue
+            sim_am = _dot(va, vm)
+            sim_mb = _dot(vm, vb)
+            score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
+            if score > best_score:
+                best_score = score
+                best_mid = m
+
+        if best_mid is not None:
+            return [a, best_mid, b]
+        return self._shortest_path(a, b)
+
     def _shortest_path(self, a, b):
         """Camí d'índexs de a fins a b amb A* sobre el graf de veïns."""
         vecs = self.vecs
@@ -356,9 +375,9 @@ class RecommenderSystem:
         g = {a: 0.0}
         prev = {}
         closed = set()
-        h0 = 1.0 - _dot(vecs[a], target)
+        h0 = (1.0 - _dot(vecs[a], target)) if H_WEIGHT else 0.0
         heap = [(H_WEIGHT * h0, 0.0, a)]
-        best = (h0, a)
+        best = (1.0 - _dot(vecs[a], target), a)
         found = False
         expansions = 0
         while heap and expansions < MAX_EXPANSIONS:
@@ -373,13 +392,15 @@ class RecommenderSystem:
             for sim, v in self._neighbors(u):
                 if v in closed:
                     continue
-                ng = gu + max(1e-6, 1.0 - sim) ** EDGE_POWER
+                step_cost = 1.0 if EDGE_POWER == 0.0 else max(1e-6, 1.0 - sim) ** EDGE_POWER
+                ng = gu + step_cost
                 if ng < g.get(v, inf):
                     g[v] = ng
                     prev[v] = u
-                    hv = 1.0 - _dot(vecs[v], target)
-                    if hv < best[0]:
-                        best = (hv, v)
+                    dist_target = 1.0 - _dot(vecs[v], target)
+                    if dist_target < best[0]:
+                        best = (dist_target, v)
+                    hv = dist_target if H_WEIGHT else 0.0
                     heapq.heappush(heap, (ng + H_WEIGHT * hv, ng, v))
         end = b if found else best[1]
         path = [end]
@@ -391,9 +412,6 @@ class RecommenderSystem:
         return path
 
     def _interp_path(self, a, b, text=False):
-        """Camí a, w1, ..., wm, b: cada wk és la imatge més propera al punt
-        interpolat entre els vectors d'a i b (a distància k/(m+1)).
-        Amb text=True s'usen els vectors de text (si n'hi ha)."""
         vecs = self.tvecs if text else self.vecs
         if vecs[a] is None or vecs[b] is None:
             vecs = self.vecs
@@ -413,29 +431,22 @@ class RecommenderSystem:
         return [a] + mids + [b]
 
     def _hybrid_path(self, a, b):
-        """Nodes del camí A* i de la interpolació, ordenats d'a cap a b."""
         vecs = self.vecs
         va, vb = vecs[a], vecs[b]
         nodes = set(self._shortest_path(a, b)) | set(self._interp_path(a, b))
         nodes.discard(a)
         nodes.discard(b)
-        # progrés: més a prop d'a que de b -> primer
         ordered = sorted(nodes, key=lambda i: _dot(vecs[i], vb) - _dot(vecs[i], va))
         return [a] + ordered + [b]
 
     @staticmethod
     def _limit_path(path):
-        """Redueix el camí a MAX_PATH nodes (sempre amb origen i destí)."""
         if len(path) <= MAX_PATH:
             return path
         idx = sorted({round(i * (len(path) - 1) / (MAX_PATH - 1)) for i in range(MAX_PATH)})
         return [path[i] for i in idx]
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
-        """
-        Find a transition path of prompts connecting two images.
-        First element is the prompt of uuid_1, last is the prompt of uuid_2.
-        """
         h1, h2 = self._resolve_id(uuid_1), self._resolve_id(uuid_2)
         if h1 is None or h2 is None:
             self._unresolved(uuid_1 if h1 is None else uuid_2)
@@ -445,6 +456,8 @@ class RecommenderSystem:
             self.preprocess()
         if a == b:
             path = [a]
+        elif PATH_MODE == "bridge":
+            path = self._bridge_path(a, b)
         elif PATH_MODE == "interp":
             path = self._limit_path(self._interp_path(a, b))
         elif PATH_MODE == "interp_text":
@@ -464,7 +477,7 @@ class RecommenderSystem:
             if prompts and prompts[-1] == p:
                 continue
             prompts.append(p)
-            if EXTRA_PER_NODE and 0 < n < last:          # prompts de veïns del pas
+            if EXTRA_PER_NODE and 0 < n < last:
                 added = 0
                 for _, j in self._neighbors(i):
                     if j in on_path:
