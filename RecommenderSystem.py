@@ -9,9 +9,8 @@ Fase 2 (find_similar_images)
     (math.sumprod) i precàlcul dels 10.000 nodes a preprocess().
 
 Fase 3 (find_transition_prompts)
-    Cerca del camí de transició més curt i coherent entre dues imatges
-    (prioritzant ponts directes d'un pas intermedi amb prompt no buit
-    i diferent d'origen i destí).
+    Cerca global del node pont òptim de 3 passos (a -> m -> b) maximitzant
+    sim_am + sim_mb i filtrant prompts buits o duplicats.
 """
 
 import heapq
@@ -328,35 +327,13 @@ class RecommenderSystem:
         return str(p).strip()
 
     def _bridge_path(self, a, b):
-        """Busca un camí curt de transició (idealment 3 passos: a -> pont -> b)
-        maximitzant la coherència amb origen i destí i assegurant prompt no buit
-        i diferent d'origen i destí."""
+        """Búsqueda global del nodo puente óptimo de 3 pasos (a -> m -> b)
+        maximizando sim_am + sim_mb y filtrando prompts vacíos o duplicados."""
         vecs = self.vecs
         va, vb = vecs[a], vecs[b]
         pa = self._prompt(self.uuids[a])
         pb = self._prompt(self.uuids[b])
 
-        # 1) Comprova si ja existeix un pont directe al graf de veïns (a -> m -> b)
-        nb_a = {v: sim for sim, v in self._neighbors(a)}
-        if b in nb_a:
-            best_mid = None
-            best_score = -2.0
-            for m, sim_am in nb_a.items():
-                if m == b:
-                    continue
-                pm = self._prompt(self.uuids[m])
-                if not pm or pm == pa or pm == pb:
-                    continue
-                sim_mb = _dot(vecs[m], vb)
-                score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
-                if score > best_score:
-                    best_score = score
-                    best_mid = m
-            if best_mid is not None:
-                return [a, best_mid, b]
-            return [a, b]
-
-        # 2) Cerca global del node intermedi m amb prompt que millor connecti a i b
         best_mid = None
         best_score = -2.0
         for m, vm in enumerate(vecs):
@@ -367,7 +344,7 @@ class RecommenderSystem:
                 continue
             sim_am = _dot(va, vm)
             sim_mb = _dot(vm, vb)
-            score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
+            score = sim_am + sim_mb
             if score > best_score:
                 best_score = score
                 best_mid = m
