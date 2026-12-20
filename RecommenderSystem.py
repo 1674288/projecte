@@ -341,7 +341,8 @@ class RecommenderSystem:
                 if m == b or not self._prompt(self.uuids[m]):
                     continue
                 sim_mb = _dot(vecs[m], vb)
-                score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
+                score = sim_am + sim_mb
+
                 if score > best_score:
                     best_score = score
                     best_mid = m
