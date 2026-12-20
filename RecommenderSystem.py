@@ -10,7 +10,8 @@ Fase 2 (find_similar_images)
 
 Fase 3 (find_transition_prompts)
     Cerca del camí de transició més curt i coherent entre dues imatges
-    (prioritzant ponts directes d'un pas intermedi amb prompt no buit).
+    (prioritzant ponts directes d'un pas intermedi amb prompt no buit
+    i diferent d'origen i destí).
 """
 
 import heapq
@@ -328,9 +329,12 @@ class RecommenderSystem:
 
     def _bridge_path(self, a, b):
         """Busca un camí curt de transició (idealment 3 passos: a -> pont -> b)
-        maximitzant la coherència amb origen i destí i assegurant prompt no buit."""
+        maximitzant la coherència amb origen i destí i assegurant prompt no buit
+        i diferent d'origen i destí."""
         vecs = self.vecs
         va, vb = vecs[a], vecs[b]
+        pa = self._prompt(self.uuids[a])
+        pb = self._prompt(self.uuids[b])
 
         # 1) Comprova si ja existeix un pont directe al graf de veïns (a -> m -> b)
         nb_a = {v: sim for sim, v in self._neighbors(a)}
@@ -338,10 +342,13 @@ class RecommenderSystem:
             best_mid = None
             best_score = -2.0
             for m, sim_am in nb_a.items():
-                if m == b or not self._prompt(self.uuids[m]):
+                if m == b:
+                    continue
+                pm = self._prompt(self.uuids[m])
+                if not pm or pm == pa or pm == pb:
                     continue
                 sim_mb = _dot(vecs[m], vb)
-                score = sim_am + sim_mb
+                score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
                 if score > best_score:
                     best_score = score
                     best_mid = m
@@ -353,11 +360,14 @@ class RecommenderSystem:
         best_mid = None
         best_score = -2.0
         for m, vm in enumerate(vecs):
-            if m == a or m == b or not self._prompt(self.uuids[m]):
+            if m == a or m == b:
+                continue
+            pm = self._prompt(self.uuids[m])
+            if not pm or pm == pa or pm == pb:
                 continue
             sim_am = _dot(va, vm)
             sim_mb = _dot(vm, vb)
-            score = sim_am + sim_mb
+            score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
             if score > best_score:
                 best_score = score
                 best_mid = m
