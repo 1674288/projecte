@@ -342,7 +342,6 @@ class RecommenderSystem:
                     continue
                 sim_mb = _dot(vecs[m], vb)
                 score = sim_am + sim_mb
-
                 if score > best_score:
                     best_score = score
                     best_mid = m
@@ -358,7 +357,7 @@ class RecommenderSystem:
                 continue
             sim_am = _dot(va, vm)
             sim_mb = _dot(vm, vb)
-            score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
+            score = sim_am + sim_mb
             if score > best_score:
                 best_score = score
                 best_mid = m
@@ -489,4 +488,3 @@ class RecommenderSystem:
                         if added >= EXTRA_PER_NODE:
                             break
         return prompts
-
