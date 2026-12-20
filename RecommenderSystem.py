@@ -1,18 +1,17 @@
-# -*- coding: utf-8 -*-
 """
 RecommenderSystem.py - Sistema de recomanació d'imatges (Fases 2 i 3).
-
+ 
 Només s'usa la llibreria estàndard de Python.
-
+ 
 Fase 2 (find_similar_images)
     Índex IVF ràpid amb projecció aleatòria + reranking exacte en C
     (math.sumprod) i precàlcul dels 10.000 nodes a preprocess().
-
+ 
 Fase 3 (find_transition_prompts)
-    Cerca global del node pont òptim de 3 passos (a -> m -> b) maximitzant
-    sim_am + sim_mb i filtrant prompts buits o duplicats.
+    Cerca del camí de transició més curt i coherent entre dues imatges
+    (prioritzant ponts directes d'un pas intermedi amb prompt no buit).
 """
-
+ 
 import heapq
 import json
 import math
@@ -21,14 +20,14 @@ import time
 import uuid as uuidlib
 from datetime import datetime
 from operator import mul
-
+ 
 try:                                   # Python >= 3.12: producte escalar en C
     from math import sumprod as _dot
 except ImportError:                    # versions anteriors
     def _dot(a, b):
         return sum(map(mul, a, b))
-
-
+ 
+ 
 # ---- paràmetres ----------------------------------------------------------
 REDUCED_DIM = 64
 N_PROBE = 20
@@ -49,26 +48,26 @@ INTERP_STEPS = 1
 SEED = 2026
 DIAG_LIMIT = 5
 SPACES = ("internal", "key", "base", "stem", "u5key", "u5base", "u5stem", "u5png")
-
-
+ 
+ 
 class Gallery:
     """Minimal result container: find_similar_images() must return an object
     with an `images` attribute holding the list of UUIDs."""
-
+ 
     def __init__(self):
         self.gallery_name = ""
         self.description = ""
         self.created_date = datetime.now().strftime("%Y-%m-%d")
         self.images = []
-
-
+ 
+ 
 class RecommenderSystem:
-
+ 
     def __init__(self, vectors_path: str, image_data=None, image_id=None):
         self.vectors_path = vectors_path
         self.image_data = image_data
         self.image_id = image_id
-
+ 
         self.uuids = []
         self.keys = []
         self.pos = {}
@@ -82,9 +81,9 @@ class RecommenderSystem:
         self._spaces = {}
         self._alias = {}
         self._diag_left = DIAG_LIMIT
-
+ 
         self._load_vectors()
-
+ 
     # ------------------------------------------------------------ càrrega
     def _uuid_maps(self):
         uuids, names = set(), {}
@@ -102,7 +101,7 @@ class RecommenderSystem:
             except Exception:
                 pass
         return uuids, names
-
+ 
     def _to_uuid(self, key, uuids, names):
         if key in uuids:
             return key
@@ -121,7 +120,7 @@ class RecommenderSystem:
                 if u:
                     return u
         return key
-
+ 
     def _load_vectors(self):
         with open(self.vectors_path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -148,7 +147,7 @@ class RecommenderSystem:
         self._build_aliases()
         print("[RecommenderSystem] vectors: {} | exemple clau: {!r} | exemple UUID: {!r}".format(
             len(self.uuids), self.keys[:1], self.uuids[:1]))
-
+ 
     # ------------------------------------------------------------ identificadors
     def _make_id(self, space, i):
         if space == "internal":
@@ -171,33 +170,33 @@ class RecommenderSystem:
         if space == "u5stem":
             return str(uuidlib.uuid5(ns, stem))
         return str(uuidlib.uuid5(ns, stem + ".png"))
-
+ 
     def _space_ids(self, space):
         ids = self._spaces.get(space)
         if ids is None:
             ids = [self._make_id(space, i) for i in range(len(self.uuids))]
             self._spaces[space] = ids
         return ids
-
+ 
     def _build_aliases(self):
         self._alias = {}
         for space in SPACES:
             for i, ident in enumerate(self._space_ids(space)):
                 self._alias.setdefault(ident, (space, i))
-
+ 
     def _resolve_id(self, ident):
         try:
             return self._alias.get(ident)
         except TypeError:
             return None
-
+ 
     def _unresolved(self, ident):
         if self._diag_left > 0:
             self._diag_left -= 1
             raise LookupError(
                 "Identificador no trobat: {!r} | imatges: {} | exemples: UUID={!r} clau={!r}".format(
                     ident, len(self.uuids), self.uuids[:2], self.keys[:2]))
-
+ 
     # ------------------------------------------------------------ índex
     def preprocess(self):
         if self._ready:
@@ -211,13 +210,13 @@ class RecommenderSystem:
         if time.perf_counter() - t0 < MAX_BEFORE_PRECOMPUTE:
             self._precompute()
         self._ready = True
-
+ 
     def _build_index(self, t0):
         n = len(self.vecs)
         dim = len(self.vecs[0])
         rd = min(REDUCED_DIM, dim)
         rng = random.Random(SEED)
-
+ 
         proj = [[rng.gauss(0.0, 1.0) for _ in range(dim)] for _ in range(rd)]
         red = []
         for v in self.vecs:
@@ -225,7 +224,7 @@ class RecommenderSystem:
             nr = math.sqrt(_dot(r, r)) or 1.0
             red.append([x / nr for x in r])
         self.red = red
-
+ 
         c = int(max(8, min(200, round(math.sqrt(n)))))
         order = list(range(n))
         rng.shuffle(order)
@@ -248,7 +247,7 @@ class RecommenderSystem:
                 cents[j] = [a / nrm for a in acc]
         self._centroids = cents
         self._members = members
-
+ 
     def _precompute(self):
         deadline = time.perf_counter() + PRECOMPUTE_SECONDS
         for i in range(len(self.uuids)):
@@ -256,13 +255,13 @@ class RecommenderSystem:
                 break
             if i not in self._cache:
                 self._cache[i] = self._top(i, KNN)
-
+ 
     def _top(self, i, k):
         v = self.vecs[i]
         if not self._centroids:
             sims = [(_dot(v, w), j) for j, w in enumerate(self.vecs) if j != i]
             return heapq.nlargest(k, sims)
-
+ 
         r = self.red[i]
         need = max(k, RERANK) + 1
         cs = sorted(((_dot(r, cv), j) for j, cv in enumerate(self._centroids)),
@@ -278,14 +277,14 @@ class RecommenderSystem:
         vecs = self.vecs
         exact = [(_dot(v, vecs[j]), j) for _, j in best]
         return heapq.nlargest(k, exact)
-
+ 
     def _neighbors(self, i):
         res = self._cache.get(i)
         if res is None:
             res = self._top(i, KNN)
             self._cache[i] = res
         return res[:KNN]
-
+ 
     # ------------------------------------------------------------ similitud
     @staticmethod
     def cosine_similarity(vec_a, vec_b):
@@ -293,7 +292,7 @@ class RecommenderSystem:
         norm_a = sum(a * a for a in vec_a) ** 0.5
         norm_b = sum(b * b for b in vec_b) ** 0.5
         return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
-
+ 
     # ------------------------------------------------------------ Fase 2
     def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:
         gallery = Gallery()
@@ -313,7 +312,7 @@ class RecommenderSystem:
         ids = self._space_ids(space)
         gallery.images = [ids[j] for _, j in res[:k]]
         return gallery
-
+ 
     # ------------------------------------------------------------ Fase 3
     def _prompt(self, uuid):
         if self.image_data is None:
@@ -325,34 +324,47 @@ class RecommenderSystem:
         if p is None or p == "None":
             return ""
         return str(p).strip()
-
+ 
     def _bridge_path(self, a, b):
-        """Búsqueda global del nodo puente óptimo de 3 pasos (a -> m -> b)
-        maximizando sim_am + sim_mb y filtrando prompts vacíos o duplicados."""
+        """Busca un camí curt de transició (idealment 3 passos: a -> pont -> b)
+        maximitzant la coherència amb origen i destí i assegurant prompt no buit."""
         vecs = self.vecs
         va, vb = vecs[a], vecs[b]
-        pa = self._prompt(self.uuids[a])
-        pb = self._prompt(self.uuids[b])
-
+ 
+        # 1) Comprova si ja existeix un pont directe al graf de veïns (a -> m -> b)
+        nb_a = {v: sim for sim, v in self._neighbors(a)}
+        if b in nb_a:
+            best_mid = None
+            best_score = -2.0
+            for m, sim_am in nb_a.items():
+                if m == b or not self._prompt(self.uuids[m]):
+                    continue
+                sim_mb = _dot(vecs[m], vb)
+                score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
+                if score > best_score:
+                    best_score = score
+                    best_mid = m
+            if best_mid is not None:
+                return [a, best_mid, b]
+            return [a, b]
+ 
+        # 2) Cerca global del node intermedi m amb prompt que millor connecti a i b
         best_mid = None
         best_score = -2.0
         for m, vm in enumerate(vecs):
-            if m == a or m == b:
-                continue
-            pm = self._prompt(self.uuids[m])
-            if not pm or pm == pa or pm == pb:
+            if m == a or m == b or not self._prompt(self.uuids[m]):
                 continue
             sim_am = _dot(va, vm)
             sim_mb = _dot(vm, vb)
-            score = sim_am + sim_mb
+            score = min(sim_am, sim_mb) + 0.25 * (sim_am + sim_mb)
             if score > best_score:
                 best_score = score
                 best_mid = m
-
+ 
         if best_mid is not None:
             return [a, best_mid, b]
         return self._shortest_path(a, b)
-
+ 
     def _shortest_path(self, a, b):
         """Camí d'índexs de a fins a b amb A* sobre el graf de veïns."""
         vecs = self.vecs
@@ -396,7 +408,7 @@ class RecommenderSystem:
         if path[-1] != b:
             path.append(b)
         return path
-
+ 
     def _interp_path(self, a, b, text=False):
         vecs = self.tvecs if text else self.vecs
         if vecs[a] is None or vecs[b] is None:
@@ -415,7 +427,7 @@ class RecommenderSystem:
             used.add(best[1])
             mids.append(best[1])
         return [a] + mids + [b]
-
+ 
     def _hybrid_path(self, a, b):
         vecs = self.vecs
         va, vb = vecs[a], vecs[b]
@@ -424,14 +436,14 @@ class RecommenderSystem:
         nodes.discard(b)
         ordered = sorted(nodes, key=lambda i: _dot(vecs[i], vb) - _dot(vecs[i], va))
         return [a] + ordered + [b]
-
+ 
     @staticmethod
     def _limit_path(path):
         if len(path) <= MAX_PATH:
             return path
         idx = sorted({round(i * (len(path) - 1) / (MAX_PATH - 1)) for i in range(MAX_PATH)})
         return [path[i] for i in idx]
-
+ 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         h1, h2 = self._resolve_id(uuid_1), self._resolve_id(uuid_2)
         if h1 is None or h2 is None:
@@ -452,7 +464,7 @@ class RecommenderSystem:
             path = self._limit_path(self._hybrid_path(a, b))
         else:
             path = self._limit_path(self._shortest_path(a, b))
-
+ 
         prompts = []
         last = len(path) - 1
         on_path = set(path)
