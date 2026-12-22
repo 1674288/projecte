@@ -1,17 +1,3 @@
-"""
-RecommenderSystem.py - Sistema de recomanació d'imatges (Fases 2 i 3).
- 
-Només s'usa la llibreria estàndard de Python.
- 
-Fase 2 (find_similar_images)
-    Índex IVF ràpid amb projecció aleatòria + reranking exacte en C
-    (math.sumprod) i precàlcul dels 10.000 nodes a preprocess().
- 
-Fase 3 (find_transition_prompts)
-    Cerca del camí de transició més curt i coherent entre dues imatges
-    (prioritzant ponts directes d'un pas intermedi amb prompt no buit).
-"""
- 
 import heapq
 import json
 import math
