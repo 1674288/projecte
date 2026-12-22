@@ -279,16 +279,16 @@ class RecommenderSystem:
         norm_b = sum(b * b for b in vec_b) ** 0.5
         return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
  
-    # ------------------------------------------------------------ Fase 2     load vectors / preprocess / _top(i,k)
+    # ------------------------------------------------------------ Fase 2    normalitzar vectors amb load vectors / preprocess crea index  IVFper guardar els vectors en clusters/ _top(i,k) creem els 150 candidats en 20 clusters
     def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:  # Rep un ID d'imatge i quants resultats volem (k=10 per defecte)
-        gallery = Gallery()                                              # Crea l'objecte Gallery buit on guardarem la resposta
+        gallery = Gallery()                                              
         hit = self._resolve_id(query_uuid)                               # Busca quin índex i format d'ID té aquesta imatge (en O(1))
-        if hit is None:                                                  # Si no existeix aquesta imatge al nostre sistema
-            self._unresolved(query_uuid)                                 # Avisa o llança error de diagnòstic
+        if hit is None:                                                  
+            self._unresolved(query_uuid)                                 
             return gallery                                               # Retorna la galeria buida i acaba
         space, i = hit                                                   # Separa el format d'ID ('space') i la posició numèrica ('i')
-        if k <= 0:                                                       # Si ens demanen 0 imatges (o un número negatiu)
-            return gallery                                               # Retorna la galeria buida i acaba
+        if k <= 0:                                                       
+            return gallery                                               
         if not self._ready:                                              # Si encara no hem preparat l'índex i la memòria cau
             self.preprocess()                                            # Executa preprocess() per deixar-ho tot llest
         res = self._cache.get(i)                                         # Busca els veïns d'aquesta imatge directament a la memòria cau (en O(1))
