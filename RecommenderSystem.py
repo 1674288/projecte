@@ -50,22 +50,22 @@ class Gallery:
 class RecommenderSystem:
  
     def __init__(self, vectors_path: str, image_data=None, image_id=None):
-        self.vectors_path = vectors_path
+        self.vectors_path = vectors_path   #ruta vectors
         self.image_data = image_data
         self.image_id = image_id
  
         self.uuids = []
-        self.keys = []
+        self.keys = []  # llista claus originals index
         self.pos = {}
         self.vecs = []         # vectors CLIP normalitzats
         self.tvecs = []        # vectors de text normalitzats (None si no n'hi ha)
-        self.red = []
+        self.red = []     # vectors normalitzats a 64D
         self._centroids = []
         self._members = []
         self._cache = {}       # índex -> [(similitud, índex veí), ...] ordenat
-        self._ready = False
+        self._ready = False  # si preproces eata executat
         self._spaces = {}
-        self._alias = {}
+        self._alias = {}   # diccionari hash global
         self._diag_left = DIAG_LIMIT
  
         self._load_vectors()
@@ -107,7 +107,7 @@ class RecommenderSystem:
                     return u
         return key
  
-    def _load_vectors(self):
+    def _load_vectors(self):  # llegir embeddings CLIPS i normalitzar
         with open(self.vectors_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         raw = data.get("vectors", data) if isinstance(data, dict) else {}
@@ -197,7 +197,7 @@ class RecommenderSystem:
             self._precompute()
         self._ready = True
  
-    def _build_index(self, t0):
+    def _build_index(self, t0):  # construir projecció aleatoria a 64 dimensions
         n = len(self.vecs)
         dim = len(self.vecs[0])
         rd = min(REDUCED_DIM, dim)
@@ -242,7 +242,7 @@ class RecommenderSystem:
             if i not in self._cache:
                 self._cache[i] = self._top(i, KNN)
  
-    def _top(self, i, k):
+    def _top(self, i, k):  # mirar els clusters mes aprops, agafa els 150 millors candidats i fem el recalcul sobre aquest 150 per similtud
         v = self.vecs[i]
         if not self._centroids:
             sims = [(_dot(v, w), j) for j, w in enumerate(self.vecs) if j != i]
@@ -279,25 +279,26 @@ class RecommenderSystem:
         norm_b = sum(b * b for b in vec_b) ** 0.5
         return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
  
-    # ------------------------------------------------------------ Fase 2
-    def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:
-        gallery = Gallery()
-        hit = self._resolve_id(query_uuid)
-        if hit is None:
-            self._unresolved(query_uuid)
-            return gallery
-        space, i = hit
-        if k <= 0:
-            return gallery
-        if not self._ready:
-            self.preprocess()
-        res = self._cache.get(i)
-        if res is None or len(res) < k:
-            res = self._top(i, max(k, KNN))
-            self._cache[i] = res
-        ids = self._space_ids(space)
-        gallery.images = [ids[j] for _, j in res[:k]]
-        return gallery
+    # ------------------------------------------------------------ Fase 2     load vectors / preprocess / _top(i,k)
+    def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:  # Rep un ID d'imatge i quants resultats volem (k=10 per defecte)
+        gallery = Gallery()                                              # Crea l'objecte Gallery buit on guardarem la resposta
+        hit = self._resolve_id(query_uuid)                               # Busca quin índex i format d'ID té aquesta imatge (en O(1))
+        if hit is None:                                                  # Si no existeix aquesta imatge al nostre sistema
+            self._unresolved(query_uuid)                                 # Avisa o llança error de diagnòstic
+            return gallery                                               # Retorna la galeria buida i acaba
+        space, i = hit                                                   # Separa el format d'ID ('space') i la posició numèrica ('i')
+        if k <= 0:                                                       # Si ens demanen 0 imatges (o un número negatiu)
+            return gallery                                               # Retorna la galeria buida i acaba
+        if not self._ready:                                              # Si encara no hem preparat l'índex i la memòria cau
+            self.preprocess()                                            # Executa preprocess() per deixar-ho tot llest
+        res = self._cache.get(i)                                         # Busca els veïns d'aquesta imatge directament a la memòria cau (en O(1))
+        if res is None or len(res) < k:                                  # Si no els tenim guardats o ens en demanen més dels que hi ha
+            res = self._top(i, max(k, KNN))                              # Els calcula amb l'índex IVF + reranking exacte
+            self._cache[i] = res                                         # Els guarda a la memòria cau per a la pròxima vegada
+        ids = self._space_ids(space)                                     # Recupera la llista d'IDs en el mateix format que ens han passat
+        gallery.images = [ids[j] for _, j in res[:k]]                    # Agafa els k primers veïns, els passa a ID i els posa a la galeria
+        return gallery                                                   # Retorna la galeria amb les imatges més similars
+
  
     # ------------------------------------------------------------ Fase 3
     def _prompt(self, uuid):
@@ -349,9 +350,9 @@ class RecommenderSystem:
  
         if best_mid is not None:
             return [a, best_mid, b]
-        return self._shortest_path(a, b)
+        return self._t_path(a, b)
  
-    def _shortest_path(self, a, b):
+    def _t_path(self, a, b):
         """Camí d'índexs de a fins a b amb A* sobre el graf de veïns."""
         vecs = self.vecs
         target = vecs[b]
